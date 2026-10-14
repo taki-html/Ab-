@@ -1,50 +1,33 @@
-# PA20-22 — Monitoramento de máquinas (LoRa → MQTT → FFT → Web)
+# PA20-22 — Monitoramento de máquinas (LoRa → MQTT → Web)
 
-Monorepo do projeto. Veja `docs/` para a arquitetura completa.
+Monorepo do projeto. A arquitetura completa está em [`docs/arquitetura.md`](docs/arquitetura.md)
+— é a fonte única de verdade. O `docs/Estudo_Fourier.pdf` é anterior e está desatualizado.
 
-## Subir o ambiente
+## Estado
 
-```bash
-docker compose up --build
-```
+Em construção, etapa por etapa (ver §9 da arquitetura).
 
-Sobe três containers: Mosquitto (1883), MySQL (3306) e a API (8000).
-A primeira subida demora — o MySQL precisa criar o banco.
-
-Confira: http://localhost:8000/docs (Swagger da API, dá para testar tudo
-sem front nenhum).
-
-## Ver dados sem hardware
-
-Em outro terminal, no host:
-
-```bash
-pip install paho-mqtt numpy
-python backend/tools/fake_node.py
-```
-
-Ele publica uma senoide de 100 Hz. Nos logs do backend
-(`docker compose logs -f backend`) deve aparecer `pico em 100.0 Hz`.
-**Se não aparecer 100, o problema é o código — não o rádio.**
+| # | Etapa | Estado |
+|---|---|---|
+| 0 | Documentação v4 | feito |
+| 1 | Mosquitto no compose | — |
+| 2 | Backend Node.js + nó falso | — |
+| 3 | MySQL | — |
+| 4 | API REST | — |
+| 5 | Dashboard | — |
+| 6 | Comando liga/desliga | — |
+| 7 | Linha de base e alertas | — |
+| 8 | App Android | — |
+| 9 | Firmware real | aguardando o commit do firmware |
 
 ## Estrutura
 
 ```
 infra/       configuração de Mosquitto e MySQL
-backend/     API + worker MQTT + FFT (Python)
-frontend/    dashboard React
-firmware/    nó de campo e gateway (ESP32, C++)
+backend/     API + cliente MQTT + regra de alerta (Node.js)
+frontend/    dashboard React (vindo do the-hive)
+firmware/    nós e gateway (ESP32, C++) — ver firmware/README.md
 docs/        arquitetura e diagramas
-```
-
-## Comandos úteis
-
-```bash
-docker compose logs -f backend      # ver o processamento acontecendo
-docker compose down                 # parar
-docker compose down -v              # parar e APAGAR o banco
-docker compose restart backend      # depois de mudar requirements
-mosquitto_sub -h localhost -t 'pa2022/#' -v   # espiar o tráfego MQTT
 ```
 
 ## Endereços do broker (fonte de confusão nº 1)
@@ -52,5 +35,7 @@ mosquitto_sub -h localhost -t 'pa2022/#' -v   # espiar o tráfego MQTT
 | Quem conecta | Endereço |
 |---|---|
 | Backend (dentro do compose) | `mosquitto:1883` |
-| fake_node.py / MQTT Explorer (host) | `localhost:1883` |
-| ESP32 gateway (rede local) | IP do laptop, ex. `192.168.0.42:1883` |
+| Nó falso / MQTT Explorer (no laptop) | `localhost:1883` |
+| ESP32 gateway (rede local) | IP do laptop, ex. `192.168.0.42:1883` (`ipconfig` mostra) |
+
+No Windows, o firewall bloqueia o gateway na primeira vez: libere a porta 1883 na rede privada.
