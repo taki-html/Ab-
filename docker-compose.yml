@@ -1,0 +1,11 @@
+# Ambiente local. Cada etapa da arquitetura (§9) acrescenta um serviço aqui.
+name: pa2022
+
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    ports:
+      - "1883:1883"   # laptop e gateway ESP32 conectam por aqui
+    volumes:
+      - ./infra/mosquitto/config/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    restart: unless-stopped

@@ -1,0 +1,18 @@
+.pio
+.pioenvs
+.piolibdeps
+.clang_complete
+compile_commands.json
+.vscode/.browse.c_cpp.db*
+*.pyc
+__pycache__/
+backend/php/config.php
+
+# Credenciais locais — nunca versionar
+**/secrets.h
+arduino_ide/**/secrets.h
+
+secrets.h
+.env
+__pycache__/
+*.pyc
