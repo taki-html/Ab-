@@ -3,8 +3,10 @@
 #include <LoRa.h>
 #include <WiFi.h>
 #include <WebServer.h>
-#include <PubSubClient.h>
+#include <MQTT.h>
+#include <ArduinoJson.h>
 #include <time.h>
+#include <esp_random.h>
 #include "Config.h"
 #include "LoraProtocol.h"
 
@@ -20,12 +22,19 @@ struct GatewayItem {
 static QueueHandle_t q=nullptr;
 static WebServer server(80);
 static WiFiClient mqttNet;
-static PubSubClient mqtt(mqttNet);
+static MQTTClient mqtt(256,256);
 
 static uint32_t rxNoise=0,rxVib=0,crcErrors=0,queueDrops=0,mqttPublished=0,mqttFailures=0;
-static uint32_t lastSeqNoise=0,lastSeqVib=0;
+struct NodeRxState {
+  bool initialized=false;
+  uint64_t boot_id=0;
+  uint32_t last_seq=0;
+};
+static NodeRxState nodeRx[256]{};
+static uint64_t gatewayBootId=0;
 static volatile bool mqttOnline=false;
 static uint32_t lastMqttAttempt=0;
+static bool ntpStarted=false;
 
 static uint32_t unixNow(){
   const time_t t=time(nullptr);
@@ -41,6 +50,46 @@ static String isoUtc(uint32_t epoch){
   return String(b);
 }
 
+static uint64_t generateBootId(){
+  uint64_t id=(uint64_t(esp_random())<<32)|uint64_t(esp_random());
+  return id ? id : 1;
+}
+
+static String bootIdHex(uint64_t id){
+  char b[17];
+  snprintf(b,sizeof(b),"%08lX%08lX",(unsigned long)(id>>32),(unsigned long)(id&0xFFFFFFFFu));
+  return String(b);
+}
+
+// Retorna YYYYMMDDT (T=1,2,3). 0 = NTP ainda indisponivel.
+static uint32_t currentShiftId(){
+  const uint32_t epoch=unixNow();
+  if(!epoch)return 0;
+  int64_t localEpoch=int64_t(epoch)+int64_t(Config::SHIFT_LOCAL_UTC_OFFSET_SECONDS);
+  time_t localTime=(time_t)localEpoch;
+  struct tm tmv{};
+  gmtime_r(&localTime,&tmv);
+  uint8_t shift=0;
+  if(tmv.tm_hour>=Config::SHIFT_3_START_H)shift=3;
+  else if(tmv.tm_hour>=Config::SHIFT_2_START_H)shift=2;
+  else if(tmv.tm_hour>=Config::SHIFT_1_START_H)shift=1;
+  else {
+    shift=3;
+    localTime-=86400;
+    gmtime_r(&localTime,&tmv);
+  }
+  const uint32_t ymd=uint32_t(tmv.tm_year+1900)*10000u+uint32_t(tmv.tm_mon+1)*100u+uint32_t(tmv.tm_mday);
+  return ymd*10u+shift;
+}
+
+static void ensureNtp(){
+  if(WiFi.status()==WL_CONNECTED && !ntpStarted){
+    configTime(0,0,"pool.ntp.org","time.google.com");
+    ntpStarted=true;
+    Serial.println(F("[NTP] sincronizacao iniciada."));
+  }
+}
+
 static bool wifiConnect(){
   WiFi.mode(WIFI_STA);WiFi.setSleep(false);
   IPAddress ip(Config::IP1,Config::IP2,Config::IP3,Config::IP4);
@@ -53,7 +102,7 @@ static bool wifiConnect(){
   Serial.println();
   if(WiFi.status()==WL_CONNECTED){
     Serial.printf("[WIFI] OK | SSID=%s | IP=%s | gateway=%s\n",WIFI_SSID,WiFi.localIP().toString().c_str(),WiFi.gatewayIP().toString().c_str());
-    configTime(0,0,"pool.ntp.org","time.google.com");
+    ensureNtp();
     return true;
   }
   Serial.println(F("[WIFI] offline; recepcao LoRa continua."));
@@ -77,106 +126,180 @@ static bool loraBegin(){
   return true;
 }
 
-static void ack(uint8_t dest,uint32_t seq,uint8_t type,int rssi,float snr){
+static void ack(uint8_t dest,uint64_t ackedBootId,uint32_t seq,uint8_t type,int rssi,float snr){
   NgProto::AckPacket a{};
-  a.h.magic=NgProto::MAGIC;a.h.version=NgProto::VERSION;a.h.type=NgProto::PKT_ACK;
-  a.h.source=Config::NODE_ID;a.h.destination=dest;a.h.seq=seq;
-  a.acked_seq=seq;a.acked_type=type;a.rssi_dbm=(int16_t)rssi;a.snr_x10=(int16_t)lroundf(snr*10);
+  a.h.magic=NgProto::MAGIC;
+  a.h.version=NgProto::VERSION;
+  a.h.type=NgProto::PKT_ACK;
+  a.h.source=Config::NODE_ID;
+  a.h.destination=dest;
+  a.h.payload_size=sizeof(NgProto::AckPayload);
+  a.h.boot_id=gatewayBootId;
+  a.h.seq=seq;
+  a.p.acked_boot_id=ackedBootId;
+  a.p.acked_seq=seq;
+  a.p.current_shift_id=currentShiftId();
+  a.p.acked_type=type;
+  a.p.rssi_dbm=(int16_t)rssi;
+  a.p.snr_x10=(int16_t)lroundf(snr*10);
   a.crc32=NgProto::packetCrc(a);
   LoRa.idle();
   if(LoRa.beginPacket()){LoRa.write((const uint8_t*)&a,sizeof(a));LoRa.endPacket();}
   LoRa.receive();
 }
 
-static String commonJsonPrefix(const GatewayItem&i,const char* sensorType,const char* deviceId){
-  String j="{";
-  j+="\"schema_version\":7";
-  j+=",\"sensor_type\":\""+String(sensorType)+"\"";
-  j+=",\"device_id\":\""+String(deviceId)+"\"";
-  j+=",\"gateway_id\":\""+String(Config::GATEWAY_ID)+"\"";
-  j+=",\"timestamp_unix\":"+String(i.received_unix);
+static bool seqIsNew(uint32_t seq,uint32_t last){
+  return last==0 || (int32_t)(seq-last)>0;
+}
+
+static bool packetIsDuplicate(uint8_t source,uint64_t bootId,uint32_t seq){
+  const NodeRxState& st=nodeRx[source];
+  if(!st.initialized || st.boot_id!=bootId)return false;
+  return !seqIsNew(seq,st.last_seq);
+}
+
+static void markPacketAccepted(uint8_t source,uint64_t bootId,uint32_t seq){
+  NodeRxState& st=nodeRx[source];
+  st.initialized=true;
+  st.boot_id=bootId;
+  st.last_seq=seq;
+}
+
+static String noiseTopic(uint8_t areaId){
+  char b[96];snprintf(b,sizeof(b),"%s/%02u/ruido",Config::TOPIC_NOISE_PREFIX,areaId);return String(b);
+}
+static String vibrationTopic(uint8_t machineId){
+  char b[96];snprintf(b,sizeof(b),"%s/%02u/vibracao",Config::TOPIC_VIBRATION_PREFIX,machineId);return String(b);
+}
+
+static void addCommonJson(JsonDocument& doc,const GatewayItem&i,const char* sensorType,const String& deviceId,uint8_t nodeId,uint64_t bootId,uint32_t seq){
+  doc["schema_version"]=NgProto::VERSION;
+  doc["sensor_type"]=sensorType;
+  doc["device_id"]=deviceId;
+  doc["gateway_id"]=Config::GATEWAY_ID;
+  doc["node_id"]=nodeId;
+  doc["boot_id"]=bootIdHex(bootId);
+  doc["seq"]=seq;
+  doc["timestamp_unix"]=i.received_unix;
+  doc["timestamp_valid"]=i.received_unix!=0;
   const String iso=isoUtc(i.received_unix);
-  if(iso.length())j+=",\"timestamp_utc\":\""+iso+"\"";else j+=",\"timestamp_utc\":null";
-  return j;
+  if(iso.length())doc["timestamp_utc"]=iso;else doc["timestamp_utc"]=nullptr;
+  doc["transport"]="LORA_SX1276";
+  doc["radio_rssi_dbm"]=i.rssi;
+  doc["radio_snr_db"]=i.snr;
+  doc["packet_crc_valid"]=true;
 }
 
 static String noiseJson(const GatewayItem&i){
   const auto&p=i.noise;const auto&d=p.p;
-  String j=commonJsonPrefix(i,"NOISE","RUIDO_FABRICA_01");
-  j+=",\"node_id\":"+String(p.h.source)+",\"area_id\":"+String(d.area_id)+",\"seq\":"+String(p.h.seq);
-  j+=",\"spl_dba_slow\":"+String(d.dba_slow_x10/10.0f,1);
-  j+=",\"laeq_dba\":"+String(d.laeq_shift_x10/10.0f,1);
-  j+=",\"max_dba\":"+String(d.dba_max_x10/10.0f,1);
-  j+=",\"dominant_frequency_hz\":"+String(d.dominant_hz_x10/10.0f,1);
-  j+=",\"nr15_dose_pct\":"+String(d.dose_pct_x100/100.0f,2);
-  if(d.max_exposure_minutes!=0xFFFF)j+=",\"max_exposure_minutes\":"+String(d.max_exposure_minutes);else j+=",\"max_exposure_minutes\":null";
-  if(d.remaining_minutes!=0xFFFF)j+=",\"remaining_minutes\":"+String(d.remaining_minutes);else j+=",\"remaining_minutes\":null";
-  j+=",\"required_attenuation_db\":"+String(d.required_nrrsf_x10/10.0f,1);
-  j+=",\"protector_nrrsf_db\":"+String(d.configured_nrrsf_x10/10.0f,1);
-  j+=",\"estimated_protected_dba\":"+String(d.protected_dba_x10/10.0f,1);
-  j+=",\"exposure_status\":\""+String(NgProto::noiseStatusName(d.limit_status))+"\"";
-  j+=",\"protector_status\":\""+String(NgProto::protectionStatusName(d.protection_status))+"\"";
-  j+=",\"calibration_source\":\""+String(d.user_calibrated?"USER":"DATASHEET_APPROX")+"\"";
-  for(uint8_t b=0;b<NgProto::NOISE_BANDS;++b)j+=",\"band"+String(b)+"_pct\":"+String(d.band_pct_x100[b]/100.0f,2);
-  j+=",\"transport\":\"LORA_SX1276\",\"radio_rssi_dbm\":"+String(i.rssi)+",\"radio_snr_db\":"+String(i.snr,1)+"}";
-  return j;
+  JsonDocument doc;
+  char dev[40];snprintf(dev,sizeof(dev),"RUIDO_FABRICA_%02u",d.area_id);
+  addCommonJson(doc,i,"NOISE",String(dev),p.h.source,p.h.boot_id,p.h.seq);
+  doc["area_id"]=d.area_id;
+  if(d.shift_id)doc["shift_id"]=d.shift_id;else doc["shift_id"]=nullptr;
+  doc["spl_dba_slow"]=d.dba_slow_x10/10.0f;
+  doc["laeq_dba"]=d.laeq_shift_x10/10.0f;
+  doc["max_dba"]=d.dba_max_x10/10.0f;
+  doc["dominant_frequency_hz"]=d.dominant_hz_x10/10.0f;
+  const bool calibrated=d.user_calibrated!=0;
+  doc["calibration_valid"]=calibrated;
+  doc["safety_valid"]=calibrated;
+  doc["calibration_source"]=calibrated?"USER":"DATASHEET_APPROX";
+  doc["exposure_status"]=NgProto::noiseStatusName(d.limit_status);
+  doc["protector_status"]=NgProto::protectionStatusName(d.protection_status);
+  if(calibrated){
+    doc["nr15_dose_pct"]=d.dose_pct_x100/100.0f;
+    if(d.max_exposure_minutes!=0xFFFF)doc["max_exposure_minutes"]=d.max_exposure_minutes;else doc["max_exposure_minutes"]=nullptr;
+    if(d.remaining_minutes!=0xFFFF)doc["remaining_minutes"]=d.remaining_minutes;else doc["remaining_minutes"]=nullptr;
+    doc["required_attenuation_db"]=d.required_nrrsf_x10/10.0f;
+    doc["protector_nrrsf_db"]=d.configured_nrrsf_x10/10.0f;
+    doc["estimated_protected_dba"]=d.protected_dba_x10/10.0f;
+  }else{
+    doc["nr15_dose_pct"]=nullptr;
+    doc["max_exposure_minutes"]=nullptr;
+    doc["remaining_minutes"]=nullptr;
+    doc["required_attenuation_db"]=nullptr;
+    doc["protector_nrrsf_db"]=d.configured_nrrsf_x10/10.0f;
+    doc["estimated_protected_dba"]=nullptr;
+  }
+  doc["fft_sample_rate_hz"]=32000;
+  doc["fft_size"]=2048;
+  doc["fft_resolution_hz"]=15.625f;
+  static const char* BAND_KEYS[NgProto::NOISE_BANDS]={
+    "noise_band_31_125_pct","noise_band_125_250_pct","noise_band_250_500_pct","noise_band_500_1000_pct",
+    "noise_band_1000_2000_pct","noise_band_2000_4000_pct","noise_band_4000_8000_pct","noise_band_8000_15000_pct"};
+  for(uint8_t b=0;b<NgProto::NOISE_BANDS;++b)doc[BAND_KEYS[b]]=d.band_pct_x100[b]/100.0f;
+  String out;serializeJson(doc,out);return out;
 }
 
 static String vibJson(const GatewayItem&i){
   const auto&p=i.vib;const auto&d=p.p;
-  String j=commonJsonPrefix(i,"VIBRATION","VIBRACAO_MAQUINA_01");
-  j+=",\"node_id\":"+String(p.h.source)+",\"machine_id\":"+String(d.machine_id)+",\"seq\":"+String(p.h.seq);
-  j+=",\"rms_x_g\":"+String(d.rms_x_mg/1000.0f,4);
-  j+=",\"rms_y_g\":"+String(d.rms_y_mg/1000.0f,4);
-  j+=",\"rms_z_g\":"+String(d.rms_z_mg/1000.0f,4);
-  j+=",\"rms_vector_g\":"+String(d.rms_vector_mg/1000.0f,4);
-  j+=",\"rms_vector_m_s2\":"+String((d.rms_vector_mg/1000.0f)*9.80665f,4);
-  j+=",\"peak_g\":"+String(d.peak_mg/1000.0f,4);
-  j+=",\"velocity_rms_mm_s_est\":"+String(d.velocity_rms_mm_s_x100/100.0f,2);
-  j+=",\"displacement_rms_um_est\":"+String(d.displacement_rms_um_x100/100.0f,2);
-  j+=",\"dominant_frequency_hz\":"+String(d.dominant_hz_x100/100.0f,2);
-  j+=",\"peak_2_frequency_hz\":"+String(d.peak2_hz_x100/100.0f,2);
-  j+=",\"peak_3_frequency_hz\":"+String(d.peak3_hz_x100/100.0f,2);
-  j+=",\"dominant_rpm_est\":"+String(d.dominant_rpm);
-  j+=",\"crest_factor\":"+String(d.crest_factor_x100/100.0f,2);
-  j+=",\"dominant_axis\":\""+String("XYZ"[d.dominant_axis%3])+"\"";
-  j+=",\"condition_status\":\""+String(NgProto::vibrationStatusName(d.condition_status))+"\"";
+  JsonDocument doc;
+  char dev[44];snprintf(dev,sizeof(dev),"VIBRACAO_MAQUINA_%02u",d.machine_id);
+  addCommonJson(doc,i,"VIBRATION",String(dev),p.h.source,p.h.boot_id,p.h.seq);
+  doc["machine_id"]=d.machine_id;
+  doc["rms_x_g"]=d.rms_x_mg/1000.0f;
+  doc["rms_y_g"]=d.rms_y_mg/1000.0f;
+  doc["rms_z_g"]=d.rms_z_mg/1000.0f;
+  doc["rms_vector_g"]=d.rms_vector_mg/1000.0f;
+  doc["rms_vector_m_s2"]=(d.rms_vector_mg/1000.0f)*9.80665f;
+  doc["peak_g"]=d.peak_mg/1000.0f;
+  doc["velocity_rms_mm_s_est"]=d.velocity_rms_mm_s_x100/100.0f;
+  doc["displacement_rms_um_est"]=d.displacement_rms_um_x100/100.0f;
+  doc["dominant_frequency_hz"]=d.dominant_hz_x100/100.0f;
+  doc["peak_2_frequency_hz"]=d.peak2_hz_x100/100.0f;
+  doc["peak_3_frequency_hz"]=d.peak3_hz_x100/100.0f;
+  doc["dominant_rpm_est"]=d.dominant_rpm;
+  doc["crest_factor"]=d.crest_factor_x100/100.0f;
+  char axis[2]={"XYZ"[d.dominant_axis%3],'\0'};doc["dominant_axis"]=axis;
+  doc["condition_status"]=NgProto::vibrationStatusName(d.condition_status);
+  doc["environment_valid"]=d.environment_valid!=0;
   if(d.environment_valid){
-    j+=",\"ambient_temperature_c\":"+String(d.ambient_temp_c_x100/100.0f,2);
-    j+=",\"pressure_hpa\":"+String(d.pressure_pa/100.0f,2);
-  }else j+=",\"ambient_temperature_c\":null,\"pressure_hpa\":null";
-  for(uint8_t b=0;b<NgProto::VIB_BANDS;++b)j+=",\"band"+String(b)+"_pct\":"+String(d.band_pct_x100[b]/100.0f,2);
-  j+=",\"transport\":\"LORA_SX1276\",\"radio_rssi_dbm\":"+String(i.rssi)+",\"radio_snr_db\":"+String(i.snr,1)+"}";
-  return j;
+    doc["ambient_temperature_c"]=d.ambient_temp_c_x100/100.0f;
+    doc["pressure_hpa"]=d.pressure_pa/100.0f;
+  }else{
+    doc["ambient_temperature_c"]=nullptr;
+    doc["pressure_hpa"]=nullptr;
+  }
+  doc["fft_sample_rate_hz"]=1000;
+  doc["fft_size"]=1024;
+  doc["fft_resolution_hz"]=0.9765625f;
+  static const char* BAND_KEYS[NgProto::VIB_BANDS]={
+    "vib_band_5_10_pct","vib_band_10_25_pct","vib_band_25_50_pct",
+    "vib_band_50_100_pct","vib_band_100_150_pct","vib_band_150_180_pct"};
+  for(uint8_t b=0;b<NgProto::VIB_BANDS;++b)doc[BAND_KEYS[b]]=d.band_pct_x100[b]/100.0f;
+  String out;serializeJson(doc,out);return out;
 }
 
 static void printNoiseSummary(const GatewayItem&i){
   const auto&d=i.noise.p;
   Serial.println(F("\n========== RX RUIDO =========="));
-  Serial.printf("Area      : %u | Node %u | Seq %lu\n",d.area_id,i.noise.h.source,(unsigned long)i.noise.h.seq);
+  Serial.printf("Area      : %u | Node %u | Seq %lu | Boot %s\n",d.area_id,i.noise.h.source,(unsigned long)i.noise.h.seq,bootIdHex(i.noise.h.boot_id).c_str());
+  Serial.printf("Jornada   : %lu\n",(unsigned long)d.shift_id);
   Serial.printf("Som       : %.1f dB(A) | LAeq %.1f | Max %.1f\n",d.dba_slow_x10/10.0f,d.laeq_shift_x10/10.0f,d.dba_max_x10/10.0f);
-  Serial.printf("FFT       : %.1f Hz | Dose NR15 %.2f%%\n",d.dominant_hz_x10/10.0f,d.dose_pct_x100/100.0f);
-  Serial.printf("Situacao  : %s | EPI %s\n",NgProto::noiseStatusName(d.limit_status),NgProto::protectionStatusName(d.protection_status));
+  Serial.printf("FFT       : %.1f Hz | Calibrado: %s\n",d.dominant_hz_x10/10.0f,d.user_calibrated?"SIM":"NAO");
+  if(d.user_calibrated)Serial.printf("Dose NR15 : %.2f%% | Situacao %s | EPI %s\n",d.dose_pct_x100/100.0f,NgProto::noiseStatusName(d.limit_status),NgProto::protectionStatusName(d.protection_status));
+  else Serial.println(F("Seguranca : NAO VALIDA ate calibrar com instrumento de referencia"));
   Serial.printf("LoRa      : RSSI %d dBm | SNR %.1f dB\n",i.rssi,i.snr);
-  const String ts=isoUtc(i.received_unix);
-  Serial.printf("Data UTC  : %s\n",ts.length()?ts.c_str():"NTP aguardando");
+  const String ts=isoUtc(i.received_unix);Serial.printf("Data UTC  : %s\n",ts.length()?ts.c_str():"NTP aguardando");
   Serial.println(F("=============================="));
 }
 
 static void printVibSummary(const GatewayItem&i){
   const auto&d=i.vib.p;
   Serial.println(F("\n======== RX VIBRACAO ========="));
-  Serial.printf("Maquina   : %u | Node %u | Seq %lu\n",d.machine_id,i.vib.h.source,(unsigned long)i.vib.h.seq);
+  Serial.printf("Maquina   : %u | Node %u | Seq %lu | Boot %s\n",d.machine_id,i.vib.h.source,(unsigned long)i.vib.h.seq,bootIdHex(i.vib.h.boot_id).c_str());
   Serial.printf("RMS       : %.4f g | %.3f m/s2\n",d.rms_vector_mg/1000.0f,(d.rms_vector_mg/1000.0f)*9.80665f);
   Serial.printf("Velocidade: %.2f mm/s | Deslocamento: %.2f um\n",d.velocity_rms_mm_s_x100/100.0f,d.displacement_rms_um_x100/100.0f);
   Serial.printf("FFT       : %.2f / %.2f / %.2f Hz | ~%lu rpm\n",d.dominant_hz_x100/100.0f,d.peak2_hz_x100/100.0f,d.peak3_hz_x100/100.0f,(unsigned long)d.dominant_rpm);
   Serial.printf("Condicao  : %s | eixo %c | crest %.2f\n",NgProto::vibrationStatusName(d.condition_status),"XYZ"[d.dominant_axis%3],d.crest_factor_x100/100.0f);
   if(d.environment_valid)Serial.printf("Ambiente  : %.2f C | %.2f hPa\n",d.ambient_temp_c_x100/100.0f,d.pressure_pa/100.0f);
   Serial.printf("LoRa      : RSSI %d dBm | SNR %.1f dB\n",i.rssi,i.snr);
-  const String ts=isoUtc(i.received_unix);
-  Serial.printf("Data UTC  : %s\n",ts.length()?ts.c_str():"NTP aguardando");
+  const String ts=isoUtc(i.received_unix);Serial.printf("Data UTC  : %s\n",ts.length()?ts.c_str():"NTP aguardando");
   Serial.println(F("=============================="));
 }
+
+static void publishGatewayStatus();
 
 static bool mqttConnect(){
   if(!Config::MQTT_ENABLE||WiFi.status()!=WL_CONNECTED)return false;
@@ -189,39 +312,41 @@ static bool mqttConnect(){
   if(strlen(MQTT_USER))ok=mqtt.connect(clientId,MQTT_USER,MQTT_PASS);
   else ok=mqtt.connect(clientId);
   mqttOnline=ok;
-  if(ok)Serial.printf("[MQTT] conectado em %s:%u | client=%s\n",MQTT_BROKER,(unsigned)MQTT_PORT,clientId);
-  else {++mqttFailures;Serial.printf("[MQTT] falha rc=%d | broker=%s:%u\n",mqtt.state(),MQTT_BROKER,(unsigned)MQTT_PORT);}
+  if(ok){
+    Serial.printf("[MQTT] conectado em %s:%u | client=%s | QoS=%u\n",MQTT_BROKER,(unsigned)MQTT_PORT,clientId,Config::MQTT_QOS);
+    publishGatewayStatus();
+  }
+  else {++mqttFailures;Serial.printf("[MQTT] falha err=%d rc=%d | broker=%s:%u\n",(int)mqtt.lastError(),(int)mqtt.returnCode(),MQTT_BROKER,(unsigned)MQTT_PORT);}
   return ok;
 }
 
 static void publishGatewayStatus(){
   if(!mqtt.connected())return;
-  String j="{\"gateway_id\":\""+String(Config::GATEWAY_ID)+"\",\"online\":true";
-  j+=",\"ip\":\""+WiFi.localIP().toString()+"\"";
-  j+=",\"noise_packets\":"+String(rxNoise)+",\"vibration_packets\":"+String(rxVib);
-  j+=",\"crc_errors\":"+String(crcErrors)+",\"queue_drops\":"+String(queueDrops)+"}";
-  mqtt.publish(Config::TOPIC_GATEWAY_STATUS,j.c_str(),true);
+  JsonDocument doc;
+  doc["gateway_id"]=Config::GATEWAY_ID;doc["online"]=true;doc["ip"]=WiFi.localIP().toString();
+  doc["timestamp_unix"]=unixNow();doc["timestamp_valid"]=unixNow()!=0;
+  doc["noise_packets"]=rxNoise;doc["vibration_packets"]=rxVib;doc["crc_errors"]=crcErrors;doc["queue_drops"]=queueDrops;
+  doc["firmware"]=Config::FIRMWARE_VERSION;doc["shift_id"]=currentShiftId();
+  String j;serializeJson(doc,j);mqtt.publish(Config::TOPIC_GATEWAY_STATUS,j,true,Config::MQTT_QOS);
 }
 
 static void netTask(void*){
-  GatewayItem item{};bool pending=false;uint32_t lastStatus=0;
+  GatewayItem item{};bool pending=false;uint32_t lastStatus=millis()-Config::STATUS_INTERVAL_MS;
   for(;;){
-    if(WiFi.status()==WL_CONNECTED){mqttConnect();if(mqtt.connected())mqtt.loop();}
+    if(WiFi.status()==WL_CONNECTED){ensureNtp();mqttConnect();if(mqtt.connected()){if(!mqtt.loop()){mqttOnline=false;}}}
     else mqttOnline=false;
 
     if(!pending&&xQueueReceive(q,&item,pdMS_TO_TICKS(100))==pdTRUE)pending=true;
 
     if(pending){
-      const char* topic=item.type==NgProto::PKT_NOISE?Config::TOPIC_NOISE:Config::TOPIC_VIBRATION;
+      const String topic=item.type==NgProto::PKT_NOISE?noiseTopic(item.noise.p.area_id):vibrationTopic(item.vib.p.machine_id);
       const String json=item.type==NgProto::PKT_NOISE?noiseJson(item):vibJson(item);
       if(!Config::MQTT_ENABLE){Serial.println(F("[MQTT] desabilitado; pacote removido da fila."));pending=false;}
       else if(mqttConnect()){
-        if(mqtt.publish(topic,json.c_str(),false)){
-          ++mqttPublished;
-          Serial.printf("[MQTT] OK | %s | %u bytes\n",topic,(unsigned)json.length());
-          pending=false;
+        if(mqtt.publish(topic,json,false,Config::MQTT_QOS)){
+          ++mqttPublished;Serial.printf("[MQTT] OK QoS%u | %s | %u bytes\n",Config::MQTT_QOS,topic.c_str(),(unsigned)json.length());pending=false;
         }else{
-          ++mqttFailures;mqttOnline=false;Serial.println(F("[MQTT] falha ao publicar; mantendo pacote pendente."));mqtt.disconnect();delay(250);
+          ++mqttFailures;mqttOnline=false;Serial.printf("[MQTT] falha publish err=%d; pacote permanece pendente.\n",(int)mqtt.lastError());mqtt.disconnect();delay(250);
         }
       }else delay(100);
     }
@@ -231,66 +356,89 @@ static void netTask(void*){
 }
 
 static void health(){
-  String j="{\"ok\":true,\"role\":\"lora_mqtt_gateway\",\"ip\":\""+WiFi.localIP().toString()+"\"";
-  j+=",\"lora_mhz\":915,\"protocol_version\":"+String(NgProto::VERSION);
-  j+=",\"mqtt_online\":"+String(mqttOnline?"true":"false")+",\"mqtt_broker\":\""+String(MQTT_BROKER)+"\"";
-  j+=",\"noise_packets\":"+String(rxNoise)+",\"vibration_packets\":"+String(rxVib);
-  j+=",\"mqtt_published\":"+String(mqttPublished)+",\"mqtt_failures\":"+String(mqttFailures);
-  j+=",\"crc_errors\":"+String(crcErrors)+",\"queue_drops\":"+String(queueDrops)+"}";
-  server.send(200,"application/json",j);
+  JsonDocument doc;
+  doc["ok"]=true;doc["role"]="lora_mqtt_gateway";doc["ip"]=WiFi.localIP().toString();doc["wifi_online"]=WiFi.status()==WL_CONNECTED;
+  doc["lora_mhz"]=915;doc["firmware"]=Config::FIRMWARE_VERSION;doc["protocol_version"]=NgProto::VERSION;doc["shift_id"]=currentShiftId();doc["mqtt_online"]=(bool)mqttOnline;doc["mqtt_broker"]=MQTT_BROKER;doc["mqtt_qos"]=Config::MQTT_QOS;
+  doc["timestamp_valid"]=unixNow()!=0;doc["noise_packets"]=rxNoise;doc["vibration_packets"]=rxVib;doc["mqtt_published"]=mqttPublished;doc["mqtt_failures"]=mqttFailures;doc["crc_errors"]=crcErrors;doc["queue_drops"]=queueDrops;
+  String j;serializeJson(doc,j);server.send(200,"application/json",j);
 }
 
 static void receiveLoRa(){
   const int n=LoRa.parsePacket();if(n<=0)return;
-  uint8_t buf[160]{};size_t got=0;
+  uint8_t buf[255]{};size_t got=0;
   while(LoRa.available()&&got<sizeof(buf))buf[got++]=(uint8_t)LoRa.read();
   while(LoRa.available())LoRa.read();
   const int rssi=LoRa.packetRssi();const float snr=LoRa.packetSnr();
   if(got<sizeof(NgProto::PacketHeader)){++crcErrors;return;}
   const auto*h=reinterpret_cast<const NgProto::PacketHeader*>(buf);
   if(h->magic!=NgProto::MAGIC||h->version!=NgProto::VERSION||h->destination!=Config::NODE_ID)return;
+  if(h->source==0 || h->source==Config::NODE_ID){Serial.println(F("[LORA] source invalido; ignorado."));return;}
 
   GatewayItem item{};item.type=h->type;item.rssi=rssi;item.snr=snr;item.received_unix=unixNow();
-  bool valid=false,duplicate=false,queued=false;
+  bool valid=false,duplicate=false,queued=false,shiftResync=false;
+
   if(h->type==NgProto::PKT_NOISE&&got==sizeof(NgProto::NoisePacket)){
-    memcpy(&item.noise,buf,sizeof(item.noise));valid=NgProto::packetValid(item.noise);
-    duplicate=valid&&item.noise.h.seq==lastSeqNoise;
-    if(valid&&!duplicate){queued=xQueueSend(q,&item,0)==pdTRUE;if(queued){lastSeqNoise=item.noise.h.seq;++rxNoise;printNoiseSummary(item);}else ++queueDrops;}
+    memcpy(&item.noise,buf,sizeof(item.noise));
+    valid=NgProto::packetValid(item.noise) && NgProto::headerMatches(item.noise.h,NgProto::PKT_NOISE,sizeof(NgProto::NoisePayload));
+    if(valid){
+      duplicate=packetIsDuplicate(item.noise.h.source,item.noise.h.boot_id,item.noise.h.seq);
+      const uint32_t gatewayShift=currentShiftId();
+      shiftResync=!duplicate && gatewayShift!=0 && item.noise.p.shift_id!=gatewayShift;
+      if(shiftResync){
+        // Nao grava dose/LAeq do turno anterior. O ACK informa o novo shift e o no zera antes do proximo envio.
+        Serial.printf("[SHIFT] node=%u fora de jornada: node=%lu gateway=%lu -> ressincronizando\n",
+                      item.noise.h.source,(unsigned long)item.noise.p.shift_id,(unsigned long)gatewayShift);
+      }else if(!duplicate){
+        queued=xQueueSend(q,&item,0)==pdTRUE;
+        if(queued){markPacketAccepted(item.noise.h.source,item.noise.h.boot_id,item.noise.h.seq);++rxNoise;printNoiseSummary(item);}
+        else ++queueDrops;
+      }
+    }
   }else if(h->type==NgProto::PKT_VIBRATION&&got==sizeof(NgProto::VibrationPacket)){
-    memcpy(&item.vib,buf,sizeof(item.vib));valid=NgProto::packetValid(item.vib);
-    duplicate=valid&&item.vib.h.seq==lastSeqVib;
-    if(valid&&!duplicate){queued=xQueueSend(q,&item,0)==pdTRUE;if(queued){lastSeqVib=item.vib.h.seq;++rxVib;printVibSummary(item);}else ++queueDrops;}
+    memcpy(&item.vib,buf,sizeof(item.vib));
+    valid=NgProto::packetValid(item.vib) && NgProto::headerMatches(item.vib.h,NgProto::PKT_VIBRATION,sizeof(NgProto::VibrationPayload));
+    if(valid){
+      duplicate=packetIsDuplicate(item.vib.h.source,item.vib.h.boot_id,item.vib.h.seq);
+      if(!duplicate){
+        queued=xQueueSend(q,&item,0)==pdTRUE;
+        if(queued){markPacketAccepted(item.vib.h.source,item.vib.h.boot_id,item.vib.h.seq);++rxVib;printVibSummary(item);}
+        else ++queueDrops;
+      }
+    }
   }
 
-  if(!valid){++crcErrors;Serial.println(F("[LORA] pacote invalido/CRC."));return;}
-  if(duplicate||queued)ack(h->source,h->seq,h->type,rssi,snr);
-  if(duplicate)Serial.printf("[LORA] duplicata node=%u seq=%lu -> ACK repetido\n",h->source,(unsigned long)h->seq);
-  if(!duplicate&&!queued)Serial.printf("[LORA] DROP fila cheia node=%u seq=%lu\n",h->source,(unsigned long)h->seq);
+  if(!valid){++crcErrors;Serial.println(F("[LORA] pacote invalido/tamanho/CRC."));return;}
+  if(duplicate||queued||shiftResync)ack(h->source,h->boot_id,h->seq,h->type,rssi,snr);
+  if(duplicate)Serial.printf("[LORA] duplicata node=%u boot=%s seq=%lu -> ACK repetido\n",h->source,bootIdHex(h->boot_id).c_str(),(unsigned long)h->seq);
+  if(!duplicate&&!queued&&!shiftResync)Serial.printf("[LORA] DROP fila cheia node=%u seq=%lu\n",h->source,(unsigned long)h->seq);
 }
 
 void setup(){
   Serial.begin(115200);delay(250);
-  Serial.println(F("=== GATEWAY V7: LoRa SX1276 -> MQTT ==="));
+  gatewayBootId=generateBootId();
+  Serial.println(F("=== GATEWAY V8.1: LoRa SX1276 -> MQTT QoS1 ==="));
+  Serial.printf("Firmware=%s | Boot=%s\n",Config::FIRMWARE_VERSION,bootIdHex(gatewayBootId).c_str());
   Serial.printf("LoRa: SCK=%d MISO=%d MOSI=%d NSS=%d RST=%d DIO0=%d\n",Config::LORA_SCK,Config::LORA_MISO,Config::LORA_MOSI,Config::LORA_NSS,Config::LORA_RST,Config::LORA_DIO0);
-  if(!loraBegin())while(true){Serial.println(F("[ERRO] SX1276 - confira 3V3/GND/NSS13/RST14/DIO0=27/antena"));delay(2000);}
-  Serial.printf("[LORA] 915 MHz OK | protocolo V%u\n",NgProto::VERSION);
+  if(!loraBegin())while(true){Serial.println(F("[ERRO] SX1276 - confira 3V3/GND/NSS13/RST14/DIO0=27/antena e se o modulo e realmente SX1276 915 MHz"));delay(2000);}
+  Serial.printf("[LORA] 915 MHz OK | protocolo V%u | sync=0x%02X\n",NgProto::VERSION,Config::LORA_SYNC_WORD);
 
   wifiConnect();
-  mqtt.setServer(MQTT_BROKER,MQTT_PORT);
-  mqtt.setBufferSize(Config::MQTT_BUFFER_SIZE);
-  mqtt.setKeepAlive(Config::MQTT_KEEPALIVE_SECONDS);
+  mqtt.begin(MQTT_BROKER,MQTT_PORT,mqttNet);
+  mqtt.setOptions(Config::MQTT_KEEPALIVE_SECONDS,true,Config::MQTT_TIMEOUT_MS);
+  mqtt.setWill(Config::TOPIC_GATEWAY_STATUS,"{\"gateway_id\":\"GATEWAY_01\",\"online\":false}",true,Config::MQTT_QOS);
 
   server.on("/health",health);server.begin();
   q=xQueueCreate(32,sizeof(GatewayItem));
   if(!q)while(true){Serial.println(F("[ERRO] fila gateway"));delay(2000);}
-  xTaskCreatePinnedToCore(netTask,"mqtt",8192,nullptr,1,nullptr,0);
+  xTaskCreatePinnedToCore(netTask,"mqtt",10240,nullptr,1,nullptr,0);
   Serial.println(F("[HTTP] health: http://192.168.137.119/health"));
-  Serial.printf("[MQTT] noise=%s | vibration=%s\n",Config::TOPIC_NOISE,Config::TOPIC_VIBRATION);
+  Serial.printf("[MQTT] area: %s/XX/ruido | maquina: %s/XX/vibracao\n",Config::TOPIC_NOISE_PREFIX,Config::TOPIC_VIBRATION_PREFIX);
 }
 
 void loop(){
   receiveLoRa();server.handleClient();
   static uint32_t t=0;
   if(WiFi.status()!=WL_CONNECTED&&millis()-t>Config::WIFI_RETRY_MS){t=millis();WiFi.reconnect();}
+  ensureNtp();
   delay(1);
 }

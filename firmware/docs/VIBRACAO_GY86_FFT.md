@@ -10,7 +10,7 @@ O nó de vibração usa o MPU6050 do GY-86 como acelerômetro triaxial. Não exi
 - faixa de análise do projeto: `5 a 180 Hz`
 - velocidade/deslocamento espectral: a partir de `10 Hz`
 
-A média de cada eixo é removida antes da FFT para reduzir componente DC/gravitacional. É aplicada janela Hann.
+A média de cada eixo é removida antes da FFT para reduzir componente DC/gravitacional. É aplicada janela Hann e a potência unilateral é corrigida pelo ganho de potência da janela; a faixa analisada não é artificialmente escalada para o RMS total.
 
 ## Grandezas
 
@@ -46,3 +46,8 @@ O baseline considera velocidade, deslocamento, frequência dominante e forma do 
 ## Limitação
 
 Velocidade, deslocamento e RPM são estimativas de protótipo. O pico dominante pode ser um harmônico, e o MPU6050 não substitui instrumentação industrial calibrada. Para uso normativo, validar o conjunto contra instrumento de referência e limites do fabricante/norma aplicável.
+
+
+## GY-86 / ambiente
+
+O firmware não presume um único barômetro. Ele tenta identificar MS5611 ou BMP180/BMP085 nos endereços 0x77/0x76. Temperatura e pressão são dados auxiliares; se o barômetro não for reconhecido, `environment_valid=false` e a análise de vibração continua normalmente.

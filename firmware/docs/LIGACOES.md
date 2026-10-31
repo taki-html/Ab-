@@ -1,10 +1,10 @@
-# Ligações elétricas — V7 MQTT
+# Ligações elétricas — V8.1 MQTT
 
 > Todos os módulos devem compartilhar **GND comum**. Os SX1276 deste projeto trabalham em **3,3 V**. Conecte a antena 915 MHz antes de transmitir.
 
 ## Padrão LoRa adotado nos 3 ESP32
 
-O `NSS/CS` foi movido de GPIO5 para **GPIO13**. O GPIO5 é pino de *strapping* do ESP32; embora seja muito usado como SS, evitar esse pino reduz o risco de problemas de boot provocados por módulos externos.
+O `NSS/CS` usa **GPIO13**. O GPIO5 é pino de *strapping* do ESP32; usar GPIO13 evita que o rádio externo interfira na configuração de boot.
 
 | SX1276 | ESP32 |
 |---|---:|
@@ -37,7 +37,7 @@ O `NSS/CS` foi movido de GPIO5 para **GPIO13**. O GPIO5 é pino de *strapping* d
 
 | LCD | ESP32 |
 |---|---:|
-| VCC | 5V ou 3V3 conforme o módulo |
+| VCC | **3V3 preferencialmente**; se o backpack exigir 5 V, use level shifter no I2C |
 | GND | GND |
 | SDA | GPIO21 |
 | SCL | GPIO22 |
@@ -61,9 +61,9 @@ Este é o ESP32 mostrado na foto do projeto. O código foi ajustado especificame
 
 No mesmo barramento I2C o firmware procura:
 
-- `0x68` — MPU6050: aceleração/vibração;
-- `0x77` — BMP180/BMP085: pressão e temperatura ambiente;
-- `0x1E` — magnetômetro, apenas detectado nesta versao.
+- `0x68` ou `0x69` — MPU6050: aceleração/vibração;
+- `0x77` ou `0x76` — barômetro. O driver identifica **MS5611** ou **BMP180/BMP085**;
+- o magnetômetro não é usado nesta versão e pode não aparecer no scanner sem configurar bypass no MPU6050.
 
 ### SX1276 no ESP32 30 pinos
 
@@ -94,3 +94,8 @@ IP fixo atual do gateway: `192.168.137.119` na rede `Host_AB`, gateway `192.168.
 - Para protótipo, a saída 3V3 do DevKit normalmente pode alimentar o conjunto, mas se houver reinício/brownout durante TX, use regulador 3,3 V adequado e mantenha GND comum.
 - Evite fios longos no SPI e no I2C.
 - O GY-86 deve ser fixado rigidamente na máquina para a FFT de vibração ter significado; fita solta/espuma altera a medição.
+
+
+## Observação importante sobre LCD I2C
+
+O ESP32 **não é tolerante a 5 V nos GPIO**. Muitos backpacks I2C do LCD têm pull-ups de SDA/SCL para a própria alimentação. Por isso, prefira alimentar o backpack em 3,3 V quando ele funcionar corretamente; se precisar de 5 V, use conversor de nível lógico ou ajuste os pull-ups para 3,3 V.

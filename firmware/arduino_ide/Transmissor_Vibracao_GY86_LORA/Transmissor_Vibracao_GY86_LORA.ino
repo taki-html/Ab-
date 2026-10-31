@@ -5,7 +5,7 @@
 #include <cmath>
 #include "Config.h"
 #include "Mpu6050.h"
-#include "Bmp180.h"
+#include "Barometer.h"
 #include "VibrationAnalyzer.h"
 #include "VibrationProfile.h"
 #include "LoraSender.h"
@@ -13,7 +13,7 @@
 #include "PersistentSequence.h"
 
 static Mpu6050 mpu;
-static Bmp180 bmp;
+static Barometer baro;
 static VibrationAnalyzer analyzer;
 static VibrationProfile profile;
 static LoraSender radio;
@@ -29,6 +29,12 @@ static float ambientTempC=NAN;
 static int32_t pressurePa=0;
 static bool environmentValid=false;
 static uint32_t sampleOverruns=0;
+static uint64_t bootId=0;
+
+static uint64_t generateBootId(){
+  uint64_t id=(uint64_t(esp_random())<<32)|uint64_t(esp_random());
+  return id ? id : 1;
+}
 
 static int32_t mg(float g){return (int32_t)lroundf(g*1000.0f);}
 static uint16_t p100(float v){float x=fmaxf(0,v)*100;return (uint16_t)(x>65535?65535:lroundf(x));}
@@ -47,7 +53,7 @@ static void scanI2C(){
       ++count;
       const char* label="dispositivo";
       if(a==Config::MPU_ADDR)label="MPU6050";
-      else if(a==Config::BMP_ADDR)label="BMP180/BMP085";
+      else if(a==Config::BARO_ADDR_1||a==Config::BARO_ADDR_2)label="barometro (BMP180/MS5611 possivel)";
       else if(a==Config::MAG_ADDR)label="magnetometro";
       Serial.printf("  0x%02X -> %s\n",a,label);
     }
@@ -76,14 +82,15 @@ static bool capture(){
 
 static void updateEnvironment(){
   float t=0;int32_t p=0;
-  environmentValid=bmp.read(t,p);
+  environmentValid=baro.read(t,p);
   if(environmentValid){ambientTempC=t;pressurePa=p;}
 }
 
 static NgProto::VibrationPacket makePacket(){
   NgProto::VibrationPacket p{};
   p.h.magic=NgProto::MAGIC;p.h.version=NgProto::VERSION;p.h.type=NgProto::PKT_VIBRATION;
-  p.h.source=Config::NODE_ID;p.h.destination=Config::GATEWAY_NODE_ID;p.h.seq=sequence.next();
+  p.h.source=Config::NODE_ID;p.h.destination=Config::GATEWAY_NODE_ID;
+  p.h.payload_size=sizeof(NgProto::VibrationPayload);p.h.boot_id=bootId;p.h.seq=sequence.next();
   p.p.rms_x_mg=mg(lastFrame.rms_g[0]);
   p.p.rms_y_mg=mg(lastFrame.rms_g[1]);
   p.p.rms_z_mg=mg(lastFrame.rms_g[2]);
@@ -115,7 +122,7 @@ static void radioTask(void*){
 static void help(){
   Serial.println(F("\nCOMANDOS:"));
   Serial.println(F("BASE START | BASE SAVE | BASE SHOW | BASE RESET"));
-  Serial.println(F("ENV SHOW   -> temperatura/pressao do BMP180"));
+  Serial.println(F("ENV SHOW   -> temperatura/pressao do barometro"));
   Serial.println(F("I2C SCAN   -> lista dispositivos do GY-86"));
   Serial.println(F("REF SHOW   -> baseline/referencia da maquina"));
   Serial.println(F("HELP\n"));
@@ -131,7 +138,7 @@ static void cmd(String c){
   if(c=="ENV SHOW"){
     updateEnvironment();
     if(environmentValid)Serial.printf("[ENV] T=%.2f C | P=%.2f hPa\n",ambientTempC,pressurePa/100.0f);
-    else Serial.println(F("[ENV] BMP180 indisponivel."));
+    else Serial.println(F("[ENV] barometro indisponivel."));
     return;
   }
   if(c=="HELP"){help();return;}
@@ -148,8 +155,10 @@ static void pollSerial(){
 
 void setup(){
   Serial.begin(115200);delay(250);randomSeed(esp_random());
-  Serial.println(F("=== NO VIBRACAO: ESP32 30 PINOS + GY-86 + FFT + LoRa SX1276 ==="));
-  Serial.printf("Device=%s | %s | ponto=%s\n",Config::DEVICE_ID,Config::MACHINE_NAME,Config::MONITORING_POINT);
+  bootId=generateBootId();
+  Serial.println(F("=== NO VIBRACAO V8.1: ESP32 30 PINOS + GY-86 + FFT + LoRa SX1276 ==="));
+  Serial.printf("Firmware=%s | Device=%s | %s | ponto=%s\n",Config::FIRMWARE_VERSION,Config::DEVICE_ID,Config::MACHINE_NAME,Config::MONITORING_POINT);
+  Serial.printf("Boot=%08lX%08lX\n",(unsigned long)(bootId>>32),(unsigned long)(bootId&0xFFFFFFFFu));
   Serial.printf("I2C SDA=%d SCL=%d | LoRa SCK=%d MISO=%d MOSI=%d NSS=%d RST=%d DIO0=%d\n",
                 Config::I2C_SDA,Config::I2C_SCL,Config::LORA_SCK,Config::LORA_MISO,Config::LORA_MOSI,
                 Config::LORA_NSS,Config::LORA_RST,Config::LORA_DIO0);
@@ -160,10 +169,11 @@ void setup(){
   Wire.begin(Config::I2C_SDA,Config::I2C_SCL);
   Wire.setClock(Config::I2C_CLOCK);
   scanI2C();
-  if(!mpu.begin())while(true){Serial.println(F("[ERRO] MPU6050 - confira 3V3/GND/SDA21/SCL22 e endereco 0x68"));delay(2000);}
-  bmp.begin(); // opcional: se faltar, o no de vibracao continua funcionando
+  if(!mpu.begin())while(true){Serial.println(F("[ERRO] MPU6050 - confira 3V3/GND/SDA21/SCL22; enderecos aceitos 0x68/0x69"));delay(2000);}
+  baro.begin(); // opcional: detecta BMP180/BMP085 ou MS5611; vibracao continua se faltar
+  Serial.printf("[BARO] tipo=%s\n",baro.typeName());
   profile.begin();
-  sequence.begin("vib_seq7");
+  sequence.begin("vib_seq81");
 
   if(!radio.begin())while(true){Serial.println(F("[ERRO] SX1276 - confira 3V3/GND/SPI/NSS13/RST14/DIO0=27 e antena"));delay(2000);}
   txQueue=xQueueCreate(4,sizeof(NgProto::VibrationPacket));

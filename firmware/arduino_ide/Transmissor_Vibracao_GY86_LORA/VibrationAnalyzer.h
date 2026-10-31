@@ -35,7 +35,7 @@ class VibrationAnalyzer {
   float power_[Config::FFT_SIZE/2]{};
   float combinedPower_[Config::FFT_SIZE/2]{};
   void fft_();
-  AxisSpectrum spectrumAxis_(const float* src,float mean,float rms);
+  AxisSpectrum spectrumAxis_(const float* src,float mean);
   void findTopPeaks_(float& p1,float& p2,float& p3) const;
   static uint8_t band_(float hz);
 };

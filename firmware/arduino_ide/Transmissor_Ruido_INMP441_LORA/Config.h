@@ -9,6 +9,7 @@ static constexpr uint8_t NODE_ID = 1;
 static constexpr uint8_t GATEWAY_NODE_ID = 100;
 static constexpr uint8_t AREA_ID = 1;
 static constexpr char DEVICE_ID[] = "RUIDO_FABRICA_01";
+static constexpr char FIRMWARE_VERSION[] = "8.1.0";
 static constexpr char SENSOR_NAME[] = "INMP441";
 static constexpr char MONITORING_POINT[] = "Area fabril - ponto 01";
 
@@ -34,7 +35,7 @@ static constexpr int LORA_TX_POWER_DBM = 14;
 static constexpr int LORA_SF = 7;
 static constexpr long LORA_BW = 125000L;
 static constexpr int LORA_CR_DENOM = 5;
-static constexpr uint8_t LORA_SYNC_WORD = 0x34;
+static constexpr uint8_t LORA_SYNC_WORD = 0x12; // rede LoRa privada ponto-a-ponto
 static constexpr uint32_t ACK_TIMEOUT_MS = 900;
 static constexpr uint8_t SEND_RETRIES = 3;
 
@@ -47,7 +48,9 @@ static constexpr uint32_t LCD_REFRESH_MS=500;
 // Relatório
 static constexpr uint32_t REPORT_INTERVAL_MS = 5000;
 static constexpr uint32_t REPORT_JITTER_MS = 700;
+static constexpr uint32_t SHIFT_CHECKPOINT_MS = 300000; // 5 min: reduz perda sem gravar flash a cada leitura
 static constexpr float SLOW_TAU_SECONDS = 1.0f;
+static constexpr uint8_t CAL_AVG_WINDOWS = 32; // ~2,0 s com FFT de 64 ms
 
 // Referência provisória do datasheet do INMP441:
 // 94 dB SPL @ 1 kHz -> pico digital típico -26 dBFS.

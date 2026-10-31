@@ -8,7 +8,7 @@ O nó INMP441 calcula continuamente:
 - ponderação A aplicada no domínio da frequência;
 - dB(A) instantâneo estimado;
 - resposta SLOW aproximada por média exponencial de energia com constante de 1 s;
-- LAeq desde o último `SHIFT RESET`;
+- LAeq da jornada (`shift_id`) atual, com troca automática comandada pelo gateway;
 - dose acumulada baseada na tabela do Anexo 1 da NR-15;
 - frequência dominante e oito bandas espectrais.
 
@@ -31,15 +31,13 @@ CAL SAVE
 CAL SHOW
 ```
 
-Os coeficientes ficam gravados em `Preferences`/NVS.
+Cada ponto usa aproximadamente 2 s de média energética para ficar mais estável. Os coeficientes ficam gravados em `Preferences`/NVS.
+
+**Enquanto `CAL SAVE` não gerar uma calibração válida, o firmware publica `calibration_valid=false` e `safety_valid=false`; dose/limite/EPI não devem ser interpretados como decisão de segurança.**
 
 ## Jornada
 
-No início de uma nova jornada de teste:
-
-```text
-SHIFT RESET
-```
+Na V8.1 o gateway define automaticamente a jornada pelo NTP e envia o `shift_id` no ACK LoRa. O nó só reinicia LAeq/dose quando o identificador muda. `SHIFT RESET` continua disponível apenas para reset manual de manutenção.
 
 ## NR-15 Anexo 1
 
@@ -73,3 +71,8 @@ A NR-15 determina medição próxima ao ouvido do trabalhador para caracterizaç
 - Ministério do Trabalho e Emprego — NR-6, proteção auditiva.
 - Fundacentro — Parecer nº 1/2022/SLEP/DPA, discussão do NRRsf e ABNT NBR 16077/2021.
 - TDK/InvenSense — datasheet do INMP441 (sensibilidade típica -26 dBFS a 1 kHz / 94 dB SPL).
+
+
+## Persistência da jornada
+
+A V8.1 salva em `Preferences` um checkpoint de LAeq/dose a cada 5 minutos. Em reboot dentro do mesmo `shift_id`, o estado é restaurado. Se o gateway informar um turno diferente, o estado anterior é descartado e uma nova jornada começa. Isso melhora a continuidade do protótipo, mas não transforma o conjunto em dosímetro legal certificado.

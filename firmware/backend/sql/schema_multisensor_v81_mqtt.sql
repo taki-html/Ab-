@@ -3,15 +3,19 @@ USE audio_industrial;
 
 CREATE TABLE IF NOT EXISTS sensor_measurements (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  schema_version TINYINT UNSIGNED NOT NULL,
   sensor_type VARCHAR(24) NOT NULL,
   device_id VARCHAR(64) NOT NULL,
   gateway_id VARCHAR(64) NULL,
   node_id SMALLINT UNSIGNED NOT NULL,
+  boot_id CHAR(16) NOT NULL,
   area_id SMALLINT UNSIGNED NULL,
   machine_id SMALLINT UNSIGNED NULL,
   seq BIGINT UNSIGNED NOT NULL,
+  shift_id BIGINT UNSIGNED NULL,
   timestamp_unix BIGINT UNSIGNED NULL,
   timestamp_utc DATETIME NULL,
+  timestamp_valid BOOLEAN NOT NULL DEFAULT FALSE,
 
   -- Ruido ocupacional
   spl_dba_slow DECIMAL(7,2) NULL,
@@ -26,6 +30,16 @@ CREATE TABLE IF NOT EXISTS sensor_measurements (
   exposure_status VARCHAR(32) NULL,
   protector_status VARCHAR(40) NULL,
   calibration_source VARCHAR(32) NULL,
+  calibration_valid BOOLEAN NULL,
+  safety_valid BOOLEAN NULL,
+  noise_band_31_125_pct DECIMAL(7,3) NULL,
+  noise_band_125_250_pct DECIMAL(7,3) NULL,
+  noise_band_250_500_pct DECIMAL(7,3) NULL,
+  noise_band_500_1000_pct DECIMAL(7,3) NULL,
+  noise_band_1000_2000_pct DECIMAL(7,3) NULL,
+  noise_band_2000_4000_pct DECIMAL(7,3) NULL,
+  noise_band_4000_8000_pct DECIMAL(7,3) NULL,
+  noise_band_8000_15000_pct DECIMAL(7,3) NULL,
 
   -- Vibracao / condicao da maquina
   rms_x_g DECIMAL(12,6) NULL,
@@ -43,20 +57,29 @@ CREATE TABLE IF NOT EXISTS sensor_measurements (
   crest_factor DECIMAL(10,4) NULL,
   dominant_axis CHAR(1) NULL,
   condition_status VARCHAR(24) NULL,
+  vib_band_5_10_pct DECIMAL(7,3) NULL,
+  vib_band_10_25_pct DECIMAL(7,3) NULL,
+  vib_band_25_50_pct DECIMAL(7,3) NULL,
+  vib_band_50_100_pct DECIMAL(7,3) NULL,
+  vib_band_100_150_pct DECIMAL(7,3) NULL,
+  vib_band_150_180_pct DECIMAL(7,3) NULL,
   ambient_temperature_c DECIMAL(8,2) NULL,
   pressure_hpa DECIMAL(10,2) NULL,
+  environment_valid BOOLEAN NULL,
 
   radio_rssi_dbm SMALLINT NULL,
   radio_snr_db DECIMAL(7,2) NULL,
+  packet_crc_valid BOOLEAN NOT NULL DEFAULT TRUE,
   transport VARCHAR(24) NOT NULL DEFAULT 'LORA_SX1276',
   mqtt_topic VARCHAR(160) NULL,
   raw_json JSON NOT NULL,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
   PRIMARY KEY(id),
-  UNIQUE KEY uq_node_seq(node_id,seq),
+  UNIQUE KEY uq_device_boot_seq(device_id,boot_id,seq),
   KEY idx_machine_created(machine_id,created_at),
   KEY idx_area_created(area_id,created_at),
+  KEY idx_shift_created(shift_id,created_at),
   KEY idx_device_created(device_id,created_at),
   KEY idx_type_created(sensor_type,created_at)
 ) ENGINE=InnoDB;

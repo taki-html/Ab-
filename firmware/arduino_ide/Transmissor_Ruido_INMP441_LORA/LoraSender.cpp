@@ -21,34 +21,45 @@ bool LoraSender::begin() {
   return true;
 }
 
-bool LoraSender::waitAck_(uint32_t seq, int& rssi, float& snr) {
+bool LoraSender::waitAck_(uint64_t bootId, uint32_t seq, LoraAckInfo& info) {
   const uint32_t start=millis();
   while (millis()-start<Config::ACK_TIMEOUT_MS) {
     const int n=LoRa.parsePacket();
     if (n==(int)sizeof(NgProto::AckPacket)) {
       NgProto::AckPacket a{}; uint8_t* p=(uint8_t*)&a;
       for (size_t i=0;i<sizeof(a)&&LoRa.available();++i) p[i]=(uint8_t)LoRa.read();
-      if (NgProto::packetValid(a) && a.h.type==NgProto::PKT_ACK &&
-          a.h.destination==Config::NODE_ID && a.acked_seq==seq && a.acked_type==NgProto::PKT_NOISE) {
-        rssi=a.rssi_dbm; snr=float(a.snr_x10)/10.0f; return true;
+      if (NgProto::packetValid(a) &&
+          NgProto::headerMatches(a.h,NgProto::PKT_ACK,sizeof(NgProto::AckPayload)) &&
+          a.h.destination==Config::NODE_ID && a.h.source==Config::GATEWAY_NODE_ID &&
+          a.p.acked_boot_id==bootId && a.p.acked_seq==seq && a.p.acked_type==NgProto::PKT_NOISE) {
+        info.rssi_dbm=a.p.rssi_dbm;
+        info.snr_db=float(a.p.snr_x10)/10.0f;
+        info.current_shift_id=a.p.current_shift_id;
+        return true;
       }
-    } else if (n>0) while (LoRa.available()) LoRa.read();
+    } else if (n>0) {
+      while (LoRa.available()) LoRa.read();
+    }
     delay(2);
   }
   return false;
 }
 
-bool LoraSender::send(const NgProto::NoisePacket& pkt) {
+bool LoraSender::send(const NgProto::NoisePacket& pkt, LoraAckInfo* ackInfo) {
   for (uint8_t attempt=1;attempt<=Config::SEND_RETRIES;++attempt) {
     LoRa.idle();
     if (!LoRa.beginPacket()) { delay(50); continue; }
     LoRa.write((const uint8_t*)&pkt,sizeof(pkt));
     if (!LoRa.endPacket()) { delay(50); continue; }
     LoRa.receive();
-    int rssi=0; float snr=0;
-    if (waitAck_(pkt.h.seq,rssi,snr)) {
-      Serial.printf("[LORA] ACK seq=%lu tentativa=%u RSSI=%d SNR=%.1f\n",
-                    (unsigned long)pkt.h.seq,attempt,rssi,snr); return true;
+
+    LoraAckInfo info{};
+    if (waitAck_(pkt.h.boot_id,pkt.h.seq,info)) {
+      if(ackInfo)*ackInfo=info;
+      Serial.printf("[LORA] ACK seq=%lu tentativa=%u RSSI=%d SNR=%.1f shift=%lu\n",
+                    (unsigned long)pkt.h.seq,attempt,info.rssi_dbm,info.snr_db,
+                    (unsigned long)info.current_shift_id);
+      return true;
     }
     delay(random(120,450));
   }

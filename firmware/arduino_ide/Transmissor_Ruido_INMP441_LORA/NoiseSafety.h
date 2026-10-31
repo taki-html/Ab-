@@ -14,14 +14,27 @@ struct NoiseSafetyState {
   float configured_nrrsf_db=Config::PROTECTOR_NRR_SF_DB;
   float protected_dba=NAN;
   uint8_t limit_status=NgProto::NOISE_NOT_CALIBRATED;
-  uint8_t protection_status=NgProto::PROT_NOT_REQUIRED_BY_85;
+  uint8_t protection_status=NgProto::PROT_NOT_CALIBRATED;
+  bool safety_valid=false;
+};
+
+// Estado matematico minimo necessario para continuar a mesma jornada apos reboot.
+struct NoiseSafetyCheckpoint {
+  double slow_power=0.0;
+  double leq_energy_seconds=0.0;
+  double leq_seconds=0.0;
+  double dose_fraction=0.0;
+  float dba_max=-200.0f;
+  uint8_t slow_initialized=0;
 };
 
 class NoiseSafety {
  public:
   void resetShift();
-  void update(float dbaInstant, float dtSeconds);
+  void update(float dbaInstant, float dtSeconds, bool calibrated);
   const NoiseSafetyState& state() const { return s_; }
+  NoiseSafetyCheckpoint checkpoint() const;
+  bool restoreCheckpoint(const NoiseSafetyCheckpoint& cp);
   static uint16_t allowedMinutes(float dba);
  private:
   NoiseSafetyState s_{};

@@ -1,25 +1,23 @@
-# Subida para GitHub — V7
+# Subida para GitHub — V8.1
 
-No Git Bash, dentro do repositório local:
+Partindo da branch V7 já publicada, crie uma branch de revisão:
 
 ```bash
 cd /c/Users/Proprietario/Downloads/Projeto_ESP32
 git status
-git checkout -b feature/lora-mqtt-v7
+git switch feature/lora-mqtt-v7
+git switch -c feature/lora-mqtt-v8
 ```
 
-Copie o conteúdo da pasta `Projeto_ESP32_LORA_RUIDO_VIBRACAO_V7_MQTT` para a raiz do repositório, preservando `arduino_ide`, `backend`, `docs`, `README.md` e `.gitignore`.
+Copie o conteúdo do ZIP V8 para a raiz de `Projeto_ESP32`, mesclando `arduino_ide`, `backend`, `docs`, `README.md` e `.gitignore`.
 
 Depois:
 
 ```bash
+git add -A
 git status
-git add README.md .gitignore arduino_ide backend docs
-git status
-git commit -m "feat: integra LoRa, FFT de ruido e vibracao com gateway MQTT"
-git push -u origin feature/lora-mqtt-v7
+git commit -m "fix: revisa LoRa, FFT, MQTT QoS1 e validacao multisensor"
+git push -u origin feature/lora-mqtt-v8
 ```
 
-O arquivo `arduino_ide/Receptor_Gateway_LORA/secrets.h` está coberto pelo `.gitignore`. Publique somente `secrets.example.h`.
-
-Antes do commit, confirme que `git status` NÃO mostra `secrets.h` nem `.env`.
+`secrets.h`, `.env`, `__pycache__` e `*.pyc` estão no `.gitignore`. Antes do commit, confirme que não aparecem em `git status`.

@@ -6,7 +6,8 @@ static constexpr uint8_t NODE_ID = 2;
 static constexpr uint8_t GATEWAY_NODE_ID = 100;
 static constexpr uint8_t MACHINE_ID = 1;
 static constexpr char DEVICE_ID[] = "VIBRACAO_MAQUINA_01";
-static constexpr char SENSOR_NAME[] = "GY-86 (MPU6050 + BMP180)";
+static constexpr char FIRMWARE_VERSION[] = "8.1.0";
+static constexpr char SENSOR_NAME[] = "GY-86 (MPU6050 + barometro autodetect)";
 static constexpr char MACHINE_NAME[] = "Maquina 1";
 static constexpr char MONITORING_POINT[] = "Carcaca/mancal - ponto 01";
 
@@ -15,7 +16,8 @@ static constexpr int I2C_SDA = 21;
 static constexpr int I2C_SCL = 22;
 static constexpr uint32_t I2C_CLOCK = 400000;
 static constexpr uint8_t MPU_ADDR = 0x68;
-static constexpr uint8_t BMP_ADDR = 0x77;
+static constexpr uint8_t BARO_ADDR_1 = 0x77;
+static constexpr uint8_t BARO_ADDR_2 = 0x76;
 static constexpr uint8_t MAG_ADDR = 0x1E;
 
 // Aquisicao de vibracao. O MPU6050 fica em +/-8 g e DLPF ~184 Hz.
@@ -60,7 +62,7 @@ static constexpr int LORA_TX_POWER_DBM = 14;
 static constexpr int LORA_SF = 7;
 static constexpr long LORA_BW = 125000L;
 static constexpr int LORA_CR_DENOM = 5;
-static constexpr uint8_t LORA_SYNC_WORD = 0x34;
+static constexpr uint8_t LORA_SYNC_WORD = 0x12; // rede LoRa privada ponto-a-ponto
 static constexpr uint32_t ACK_TIMEOUT_MS = 900;
 static constexpr uint8_t SEND_RETRIES = 3;
 static constexpr uint32_t REPORT_INTERVAL_MS = 5000;

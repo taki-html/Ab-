@@ -19,28 +19,89 @@ uint16_t NoiseSafety::allowedMinutes(float dba) {
 
 void NoiseSafety::resetShift() {
   s_=NoiseSafetyState{};
-  slow_init_=false; slow_power_=0; leq_energy_seconds_=0; leq_seconds_=0; dose_fraction_=0;
+  slow_init_=false;
+  slow_power_=0;
+  leq_energy_seconds_=0;
+  leq_seconds_=0;
+  dose_fraction_=0;
   Serial.println(F("[SHIFT] Dose e LAeq reiniciados."));
 }
 
-void NoiseSafety::update(float dba, float dt) {
-  if (!std::isfinite(dba) || dt<=0.0f) { s_.limit_status=NgProto::NOISE_NOT_CALIBRATED; return; }
+NoiseSafetyCheckpoint NoiseSafety::checkpoint() const {
+  NoiseSafetyCheckpoint cp{};
+  cp.slow_power=slow_power_;
+  cp.leq_energy_seconds=leq_energy_seconds_;
+  cp.leq_seconds=leq_seconds_;
+  cp.dose_fraction=dose_fraction_;
+  cp.dba_max=s_.dba_max;
+  cp.slow_initialized=slow_init_ ? 1 : 0;
+  return cp;
+}
+
+bool NoiseSafety::restoreCheckpoint(const NoiseSafetyCheckpoint& cp) {
+  if (!std::isfinite(cp.slow_power) || !std::isfinite(cp.leq_energy_seconds) ||
+      !std::isfinite(cp.leq_seconds) || !std::isfinite(cp.dose_fraction) ||
+      !std::isfinite(cp.dba_max) || cp.slow_power < 0.0 ||
+      cp.leq_energy_seconds < 0.0 || cp.leq_seconds < 0.0 || cp.dose_fraction < 0.0) {
+    return false;
+  }
+
+  slow_power_=cp.slow_power;
+  leq_energy_seconds_=cp.leq_energy_seconds;
+  leq_seconds_=cp.leq_seconds;
+  dose_fraction_=cp.dose_fraction;
+  slow_init_=cp.slow_initialized != 0;
+
+  s_=NoiseSafetyState{};
+  s_.dba_max=cp.dba_max;
+  s_.dose_pct=float(dose_fraction_*100.0);
+  if (slow_init_ && slow_power_ > 0.0) s_.dba_slow=float(10.0*log10(slow_power_));
+  if (leq_seconds_ > 0.0 && leq_energy_seconds_ > 0.0) {
+    s_.laeq_shift=float(10.0*log10(leq_energy_seconds_/leq_seconds_));
+  }
+  // A validade regulatoria volta a ser definida na proxima amostra, com o estado atual da calibracao.
+  s_.safety_valid=false;
+  s_.limit_status=NgProto::NOISE_NOT_CALIBRATED;
+  s_.protection_status=NgProto::PROT_NOT_CALIBRATED;
+  return true;
+}
+
+void NoiseSafety::update(float dba, float dt, bool calibrated) {
+  if (!std::isfinite(dba) || dt<=0.0f) {
+    s_.safety_valid=false;
+    s_.limit_status=NgProto::NOISE_NOT_CALIBRATED;
+    s_.protection_status=NgProto::PROT_NOT_CALIBRATED;
+    return;
+  }
+
+  // A resposta SLOW e o LAeq podem ser mostrados como leitura indicativa mesmo antes da calibracao.
   const double p=pow(10.0,double(dba)/10.0);
   const double alpha=exp(-double(dt)/double(Config::SLOW_TAU_SECONDS));
   if (!slow_init_) { slow_power_=p; slow_init_=true; }
   else slow_power_=alpha*slow_power_+(1.0-alpha)*p;
   s_.dba_slow=float(10.0*log10(slow_power_));
-
   leq_energy_seconds_ += p*double(dt);
   leq_seconds_ += double(dt);
   s_.laeq_shift=float(10.0*log10(leq_energy_seconds_/leq_seconds_));
   if (s_.dba_slow > s_.dba_max) s_.dba_max=s_.dba_slow;
 
+  // Sem calibracao contra instrumento de referencia, nao usamos a leitura para decisao NR-15/EPI.
+  s_.safety_valid=calibrated;
+  if(!calibrated){
+    s_.dose_pct=0.0f;
+    s_.max_exposure_minutes=0xFFFF;
+    s_.remaining_minutes=0xFFFF;
+    s_.required_nrrsf_db=0.0f;
+    s_.configured_nrrsf_db=Config::PROTECTOR_NRR_SF_DB;
+    s_.protected_dba=NAN;
+    s_.limit_status=NgProto::NOISE_NOT_CALIBRATED;
+    s_.protection_status=NgProto::PROT_NOT_CALIBRATED;
+    return;
+  }
+
   const uint16_t allowed=allowedMinutes(s_.dba_slow);
   s_.max_exposure_minutes=allowed;
-  if (allowed==0) {
-    s_.limit_status=NgProto::NOISE_CRITICAL_115;
-  } else if (allowed!=0xFFFF) {
+  if (allowed!=0 && allowed!=0xFFFF) {
     dose_fraction_ += (double(dt)/60.0) / double(allowed);
   }
   s_.dose_pct=float(dose_fraction_*100.0);

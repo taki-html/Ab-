@@ -2,11 +2,11 @@
 #include <Preferences.h>
 #include <cmath>
 #include <cstring>
-namespace{constexpr uint32_t MAGIC=0x56494237u;}
+namespace{constexpr uint32_t MAGIC=0x56494238u; // "VIB8"}
 
 void VibrationProfile::begin(){
   Preferences p;
-  if(p.begin("vib_base7",true)){
+  if(p.begin("vib_base8",true)){
     if(p.getBytesLength("b")==sizeof(b_)){
       p.getBytes("b",&b_,sizeof(b_));
       available_=b_.magic==MAGIC;
@@ -44,13 +44,13 @@ bool VibrationProfile::saveLearning(){
   double hh=hzSq_/n_-double(b_.hzMean)*b_.hzMean;
   b_.velStd=float(sqrt(vv>0?vv:0));b_.dispStd=float(sqrt(dd>0?dd:0));b_.hzStd=float(sqrt(hh>0?hh:0));
   for(uint8_t i=0;i<NgProto::VIB_BANDS;++i)b_.bands[i]=bandSum_[i]/n_;
-  Preferences p;if(!p.begin("vib_base7",false))return false;
+  Preferences p;if(!p.begin("vib_base8",false))return false;
   size_t z=p.putBytes("b",&b_,sizeof(b_));p.end();
   available_=z==sizeof(b_);learning_=false;print();return available_;
 }
 
 void VibrationProfile::reset(){
-  Preferences p;if(p.begin("vib_base7",false)){p.clear();p.end();}
+  Preferences p;if(p.begin("vib_base8",false)){p.clear();p.end();}
   available_=false;learning_=false;memset(&b_,0,sizeof(b_));
   Serial.println(F("[BASE] apagado."));
 }

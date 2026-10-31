@@ -4,6 +4,7 @@
 
 namespace {
 constexpr float PI_F=3.14159265358979323846f;
+constexpr float HANN_POWER_GAIN=0.375f; // media de w[n]^2 para Hann
 constexpr float BL[NgProto::VIB_BANDS]={5,10,25,50,100,150};
 constexpr float BH[NgProto::VIB_BANDS]={10,25,50,100,150,180};
 }
@@ -20,7 +21,7 @@ void VibrationAnalyzer::fft_(){
     if(i<j){float t=real_[i];real_[i]=real_[j];real_[j]=t;t=imag_[i];imag_[i]=imag_[j];imag_[j]=t;}
   }
   for(size_t len=2;len<=n;len<<=1){
-    float a=-2*PI_F/float(len),wlr=cosf(a),wli=sinf(a);
+    const float a=-2*PI_F/float(len),wlr=cosf(a),wli=sinf(a);
     for(size_t i=0;i<n;i+=len){
       float wr=1,wi=0; const size_t h=len>>1;
       for(size_t j=0;j<h;++j){
@@ -34,7 +35,7 @@ void VibrationAnalyzer::fft_(){
   }
 }
 
-VibrationAnalyzer::AxisSpectrum VibrationAnalyzer::spectrumAxis_(const float* src,float mean,float rms){
+VibrationAnalyzer::AxisSpectrum VibrationAnalyzer::spectrumAxis_(const float* src,float mean){
   AxisSpectrum s{};
   memset(power_,0,sizeof(power_));
   for(size_t i=0;i<Config::FFT_SIZE;++i){
@@ -43,29 +44,27 @@ VibrationAnalyzer::AxisSpectrum VibrationAnalyzer::spectrumAxis_(const float* sr
   }
   fft_();
 
-  double rawAccelP=0,rawVelP=0,rawDispP=0;
+  const double norm=1.0/(double(Config::FFT_SIZE)*double(Config::FFT_SIZE)*double(HANN_POWER_GAIN));
+  const double g2=double(Config::G_M_S2)*double(Config::G_M_S2);
+
   for(size_t k=1;k<Config::FFT_SIZE/2;++k){
     const float hz=float(k)*Config::FFT_RESOLUTION_HZ;
     if(hz<Config::ANALYSIS_MIN_HZ||hz>Config::ANALYSIS_MAX_HZ)continue;
-    const float p=real_[k]*real_[k]+imag_[k]*imag_[k];
-    power_[k]=p;
-    rawAccelP+=p;
-    const uint8_t b=band_(hz); if(b<NgProto::VIB_BANDS)s.bandPower[b]+=p;
-    if(p>s.maxPower){s.maxPower=p;s.maxBin=k;}
-    const double omega=2.0*PI_F*hz;
-    if(hz>=Config::VELOCITY_MIN_HZ)rawVelP+=p/(omega*omega);
-    if(hz>=Config::DISPLACEMENT_MIN_HZ)rawDispP+=p/(omega*omega*omega*omega);
-  }
 
-  if(rawAccelP>0&&rms>1e-9f){
-    const double aRms=double(rms)*Config::G_M_S2;
-    const double scale=(aRms*aRms)/rawAccelP;
-    s.accelPower=aRms*aRms;
-    s.velocityPower=rawVelP*scale;
-    s.displacementPower=rawDispP*scale;
-    for(uint8_t i=0;i<NgProto::VIB_BANDS;++i)s.bandPower[i]*=scale;
-    for(size_t k=1;k<Config::FFT_SIZE/2;++k)combinedPower_[k]+=float(power_[k]*scale);
-    s.maxPower*=float(scale);
+    const double rawP=double(real_[k])*real_[k]+double(imag_[k])*imag_[k];
+    // Energia RMS de um espectro unilateral, corrigida pela potencia da janela Hann.
+    const double accelPowerG2=2.0*rawP*norm;
+    const double accelPowerSI=accelPowerG2*g2; // (m/s2)^2
+    power_[k]=float(accelPowerSI);
+
+    s.accelPower+=accelPowerSI;
+    const uint8_t b=band_(hz); if(b<NgProto::VIB_BANDS)s.bandPower[b]+=accelPowerSI;
+    if(accelPowerSI>s.maxPower){s.maxPower=float(accelPowerSI);s.maxBin=k;}
+    combinedPower_[k]+=float(accelPowerSI);
+
+    const double omega=2.0*PI_F*double(hz);
+    if(hz>=Config::VELOCITY_MIN_HZ)s.velocityPower+=accelPowerSI/(omega*omega);
+    if(hz>=Config::DISPLACEMENT_MIN_HZ)s.displacementPower+=accelPowerSI/(omega*omega*omega*omega);
   }
   return s;
 }
@@ -116,7 +115,7 @@ bool VibrationAnalyzer::analyze(const float*x,const float*y,const float*z,size_t
   double totalAccel=0,totalVel=0,totalDisp=0,totalBands[NgProto::VIB_BANDS]{};
   float strongest=0;uint8_t strongestAxis=0;
   for(uint8_t axis=0;axis<3;++axis){
-    sp[axis]=spectrumAxis_(a[axis],mean[axis],out.rms_g[axis]);
+    sp[axis]=spectrumAxis_(a[axis],mean[axis]);
     totalAccel+=sp[axis].accelPower;totalVel+=sp[axis].velocityPower;totalDisp+=sp[axis].displacementPower;
     for(uint8_t b=0;b<NgProto::VIB_BANDS;++b)totalBands[b]+=sp[axis].bandPower[b];
     if(sp[axis].maxPower>strongest){strongest=sp[axis].maxPower;strongestAxis=axis;}

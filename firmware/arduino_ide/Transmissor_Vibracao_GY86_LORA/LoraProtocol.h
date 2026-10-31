@@ -4,8 +4,10 @@
 #include "Crc32.h"
 
 namespace NgProto {
-static constexpr uint32_t MAGIC = 0x4E474C37u; // "NGL7"
-static constexpr uint8_t VERSION = 7;
+// Firmware V8.1 usa protocolo binario V9 para impedir que um firmware V8
+// interprete estruturas novas com layout diferente.
+static constexpr uint32_t MAGIC = 0x4E474C39u; // "NGL9"
+static constexpr uint8_t VERSION = 9;
 static constexpr uint8_t NODE_NOISE = 1;
 static constexpr uint8_t NODE_VIBRATION = 2;
 static constexpr uint8_t NODE_GATEWAY = 100;
@@ -29,7 +31,8 @@ enum ProtectionStatus : uint8_t {
   PROT_SELECT_EPI = 1,
   PROT_CONFIGURED_OK = 2,
   PROT_CONFIGURED_INSUFFICIENT = 3,
-  PROT_CRITICAL = 4
+  PROT_CRITICAL = 4,
+  PROT_NOT_CALIBRATED = 5
 };
 
 enum VibrationStatus : uint8_t {
@@ -45,6 +48,8 @@ struct __attribute__((packed)) PacketHeader {
   uint8_t type;
   uint8_t source;
   uint8_t destination;
+  uint16_t payload_size;
+  uint64_t boot_id;
   uint32_t seq;
 };
 
@@ -52,6 +57,7 @@ static constexpr uint8_t NOISE_BANDS = 8;
 static constexpr uint8_t VIB_BANDS = 6;
 
 struct __attribute__((packed)) NoisePayload {
+  uint32_t shift_id; // YYYYMMDDT; 0 enquanto o gateway ainda nao confirmou o turno
   int16_t dba_slow_x10;
   int16_t laeq_shift_x10;
   int16_t dba_max_x10;
@@ -103,12 +109,18 @@ struct __attribute__((packed)) VibrationPacket {
   uint32_t crc32;
 };
 
-struct __attribute__((packed)) AckPacket {
-  PacketHeader h;
+struct __attribute__((packed)) AckPayload {
+  uint64_t acked_boot_id;
   uint32_t acked_seq;
+  uint32_t current_shift_id;
   uint8_t acked_type;
   int16_t rssi_dbm;
   int16_t snr_x10;
+};
+
+struct __attribute__((packed)) AckPacket {
+  PacketHeader h;
+  AckPayload p;
   uint32_t crc32;
 };
 
@@ -120,6 +132,10 @@ inline uint32_t packetCrc(const T& pkt) {
 template <typename T>
 inline bool packetValid(const T& pkt) {
   return pkt.h.magic == MAGIC && pkt.h.version == VERSION && pkt.crc32 == packetCrc(pkt);
+}
+
+inline bool headerMatches(const PacketHeader& h, uint8_t expectedType, uint16_t expectedPayloadSize) {
+  return h.magic == MAGIC && h.version == VERSION && h.type == expectedType && h.payload_size == expectedPayloadSize;
 }
 
 static_assert(sizeof(NoisePacket) < 255, "NoisePacket excede limite LoRa");
@@ -142,7 +158,8 @@ inline const char* protectionStatusName(uint8_t s) {
     case PROT_SELECT_EPI: return "SELECIONAR_EPI";
     case PROT_CONFIGURED_OK: return "EPI_OK";
     case PROT_CONFIGURED_INSUFFICIENT: return "EPI_INSUFICIENTE";
-    default: return "CRITICO";
+    case PROT_CRITICAL: return "CRITICO";
+    default: return "NAO_CALIBRADO";
   }
 }
 

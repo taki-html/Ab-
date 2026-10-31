@@ -14,7 +14,7 @@ Isso pressupõe que o broker MQTT esteja rodando no computador que cria o hotspo
 ## Tópicos
 
 ```text
-fabrica/ambiente/ruido/01
+fabrica/area/01/ruido
 fabrica/maquina/01/vibracao
 fabrica/gateway/01/status
 ```
@@ -36,7 +36,7 @@ Som       : 91.7 dB(A) | LAeq 89.4 | Max 94.8
 FFT       : 843.7 Hz | Dose NR15 42.80%
 LoRa      : RSSI -71 dBm | SNR 8.7 dB
 ...
-[MQTT] OK | fabrica/ambiente/ruido/01
+[MQTT] OK QoS1 | fabrica/area/01/ruido
 ```
 
 Vibração:
@@ -50,9 +50,18 @@ FFT       : 29.30 / 58.60 / 117.20 Hz
 Condicao  : NORMAL
 LoRa      : RSSI -67 dBm | SNR 9.2 dB
 ...
-[MQTT] OK | fabrica/maquina/01/vibracao
+[MQTT] OK QoS1 | fabrica/maquina/01/vibracao
 ```
 
 ## Banco
 
 O processo `backend/mqtt/mqtt_to_mysql.py` assina `fabrica/#`, ignora o tópico de status e grava somente mensagens `NOISE` e `VIBRATION`.
+
+
+## Confirmação até o banco
+
+No subscriber V8.1, uma mensagem QoS1 válida não recebe PUBACK imediatamente. O ACK MQTT é enviado somente depois do `COMMIT` no MySQL. Se o banco estiver temporariamente fora, o worker continua tentando e o broker pode redeliver; a chave única `(device_id, boot_id, seq)` evita duplicação lógica sem atualizar linhas antigas.
+
+## Segurança de rede
+
+A porta 1883 sem TLS é apropriada para o laboratório/rede local isolada. Em implantação real, use autenticação e TLS (normalmente 8883) e regras de firewall.
