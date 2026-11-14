@@ -1,4 +1,4 @@
-# Ambiente local. Cada etapa da arquitetura (§9) acrescenta um serviço aqui.
+# Ambiente local completo: docker compose up -d --build
 name: pa2022
 
 services:
@@ -9,3 +9,39 @@ services:
     volumes:
       - ./infra/mosquitto/config/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
     restart: unless-stopped
+
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: pa2022   # só para o laboratório (§12 da arquitetura)
+      MYSQL_DATABASE: audio_industrial
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+      # O schema do firmware, sem alteração. Só roda com o volume vazio:
+      # para reaplicar, docker compose down -v (apaga os dados).
+      - ./firmware/backend/sql/schema_multisensor_v81_mqtt.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      # Por TCP de propósito: durante a inicialização o MySQL só responde pelo socket.
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-ppa2022"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    ports:
+      - "8000:8000"   # API e dashboard
+    depends_on:
+      mosquitto:
+        condition: service_started
+      mysql:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  mysql-data:

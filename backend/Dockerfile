@@ -1,12 +1,22 @@
+# Estágio 1: compila o dashboard. O contexto do build é a raiz do repositório.
+FROM node:24-slim AS frontend
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend ./
+RUN npm run build
+
+# Estágio 2: a API, que também serve o dashboard compilado.
 FROM python:3.12-slim
-
 WORKDIR /code
+ENV PYTHONUNBUFFERED=1
 
-# requirements antes do codigo: o pip so roda de novo se ele mudar
-COPY requirements.txt .
+# requirements antes do código: o pip só roda de novo se ele mudar
+COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app ./app
+COPY backend/app ./app
+COPY backend/tools ./tools
+COPY --from=frontend /frontend/dist ./static
 
-# --reload porque app/ esta montado como volume no compose
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

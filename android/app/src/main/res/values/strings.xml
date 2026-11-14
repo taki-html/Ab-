@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">The Hive</string>
+
+    <!-- O laptop do hotspot Host_AB. Em outra rede, troque pelo IP do laptop. -->
+    <string name="dashboard_url" translatable="false">http://192.168.137.1:8000</string>
+
+    <string name="error_page"><![CDATA[
+        <html><body style="background:#111;color:#F0F0F0;font-family:sans-serif;padding:24px">
+        <h2 style="color:#FFC107">Dashboard fora do alcance</h2>
+        <p>Conecte o celular ao hotspot Host_AB e confira se o laptop está com os containers rodando.</p>
+        <p><a style="color:#FFC107" href="%1$s">Tentar de novo</a></p>
+        </body></html>
+    ]]></string>
+</resources>

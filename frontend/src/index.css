@@ -1,0 +1,41 @@
+/* Fonte empacotada no build: o dashboard funciona no hotspot mesmo sem internet. */
+@import "@fontsource-variable/archivo/wdth.css";
+@import "tailwindcss";
+
+/* Cores da Colmeia e dos status */
+@theme {
+  --font-sans: "Archivo Variable", system-ui, sans-serif;
+  --color-hive-black: #111111;
+  --color-hive-brown: #2C241B;
+  --color-hive-yellow: #FFC107;
+  --color-hive-gold: #D4AF37;
+  --color-hive-text: #F0F0F0;
+  --color-hive-muted: #B5A993;
+  --color-hive-ok: #7CC48B;
+  --color-hive-alert: #F4745E;
+}
+
+@layer base {
+  body {
+    background-color: var(--color-hive-black);
+    color: var(--color-hive-text);
+    font-variant-numeric: tabular-nums;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-hive-yellow);
+    outline-offset: 2px;
+  }
+}
+
+@utility clip-hexagon {
+  clip-path: polygon(50% 0%, 100% 25%, 100% 75%, 50% 100%, 0% 75%, 0% 25%);
+}
+
+/* Leitura principal: larga na altura, estreita na largura, como um mostrador de painel. */
+@utility readout {
+  font-stretch: 62%;
+  font-weight: 800;
+  line-height: 0.95;
+  letter-spacing: -0.01em;
+}
