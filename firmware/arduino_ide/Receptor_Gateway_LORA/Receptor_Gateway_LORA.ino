@@ -7,6 +7,9 @@
 #include <ArduinoJson.h>
 #include <time.h>
 #include <esp_random.h>
+#include <esp_system.h>
+#include <atomic>
+#include <cstring>
 #include "Config.h"
 #include "LoraProtocol.h"
 
@@ -35,6 +38,64 @@ static uint64_t gatewayBootId=0;
 static volatile bool mqttOnline=false;
 static uint32_t lastMqttAttempt=0;
 static bool ntpStarted=false;
+
+// Camada de diagnostico independente do protocolo LoRa/MQTT.
+// DIAG V2: teste SPI somente leitura; GPIO5 alternativo exige autorizacao manual.
+// Mantem protocolo, credenciais e Config.h; nao envia pacotes de teste.
+static constexpr uint32_t DIAG_INTERVAL_MS=5000;
+static std::atomic<bool> diagLoraOk{false};
+static int diagActiveNss=Config::LORA_NSS;
+static uint32_t diagActiveSpi=0;
+static uint32_t diagLastLoraAttempt=0;
+static constexpr uint32_t DIAG_LORA_RETRY_MS=30000;
+static constexpr int DIAG_ALT_NSS=5;
+static constexpr uint32_t DIAG_SPI_HZ[]={4000000,1000000,500000,8000000};
+static bool diagNetTaskOk=false;
+static std::atomic<uint32_t> diagNetBeatMs{0};
+
+static void diagStep(const char* step){
+  Serial.printf("[DIAG %lu ms] %s | heap=%lu bytes\n",
+                (unsigned long)millis(),step,(unsigned long)ESP.getFreeHeap());
+  Serial.flush(); // Apenas nos checkpoints de inicializacao.
+}
+
+static void diagStatus(const char* state){
+  const uint32_t netBeat=diagNetBeatMs.load(std::memory_order_relaxed);
+  const uint32_t now=millis();
+  Serial.printf("[DIAG] %s | uptime=%lu s | heap=%lu | heap_min=%lu\n",
+                state,(unsigned long)(now/1000),
+                (unsigned long)ESP.getFreeHeap(),(unsigned long)ESP.getMinFreeHeap());
+  Serial.printf("[DIAG] LoRa=%s | WiFi_status=%d | IP=%s | MQTT=%s | NTP=%s\n",
+                diagLoraOk.load()?"OK":"NAO INICIADO",(int)WiFi.status(),
+                WiFi.localIP().toString().c_str(),
+                !Config::MQTT_ENABLE?"DESABILITADO":(mqttOnline?"ONLINE":"OFFLINE"),
+                time(nullptr)>1700000000?"OK":"PENDENTE");
+  Serial.printf("[DIAG] fila=%u/32 | ruido=%lu | vibracao=%lu | CRC/invalidos=%lu | drops=%lu\n",
+                q?(unsigned)uxQueueMessagesWaiting(q):0u,
+                (unsigned long)rxNoise,(unsigned long)rxVib,
+                (unsigned long)crcErrors,(unsigned long)queueDrops);
+  if(diagNetTaskOk && netBeat!=0){
+    Serial.printf("[DIAG] tarefa MQTT: ultimo ciclo ha %lu ms\n",(unsigned long)(now-netBeat));
+  }else{
+    Serial.printf("[DIAG] tarefa MQTT: %s\n",diagNetTaskOk?"AGUARDANDO PRIMEIRO CICLO":"NAO INICIADA");
+  }
+  Serial.printf("[DIAG V2] NSS=%d | SPI=%lu Hz | DIO0 configurado=%d\n",
+                diagActiveNss,(unsigned long)diagActiveSpi,Config::LORA_DIO0);
+  if(WiFi.status()==WL_CONNECTED)Serial.printf("[DIAG] WiFi RSSI=%ld dBm\n",(long)WiFi.RSSI());
+}
+
+// Leitura passiva do registrador RegVersion do SX1276 (0x42).
+// Executada apenas se LoRa.begin falhar; sem transmissao de radio.
+static uint8_t diagReadRadioVersion(int nss,uint32_t hz){
+  SPI.beginTransaction(SPISettings(hz,MSBFIRST,SPI_MODE0));
+  digitalWrite(nss,LOW);
+  SPI.transfer(0x42);
+  const uint8_t version=SPI.transfer(0x00);
+  digitalWrite(nss,HIGH);
+  SPI.endTransaction();
+  return version;
+}
+
 
 static uint32_t unixNow(){
   const time_t t=time(nullptr);
@@ -91,11 +152,13 @@ static void ensureNtp(){
 }
 
 static bool wifiConnect(){
+  diagStep("WiFi: configurando modo STA e IP fixo");
   WiFi.mode(WIFI_STA);WiFi.setSleep(false);
   IPAddress ip(Config::IP1,Config::IP2,Config::IP3,Config::IP4);
   IPAddress gw(Config::GW1,Config::GW2,Config::GW3,Config::GW4);
   IPAddress mask(255,255,255,0),dns(8,8,8,8);
   if(!WiFi.config(ip,gw,mask,dns))Serial.println(F("[WIFI] falha ao aplicar IP fixo."));
+  diagStep("WiFi: iniciando conexao (limite original de 15 s)");
   WiFi.begin(WIFI_SSID,WIFI_PASS);
   const uint32_t t=millis();
   while(WiFi.status()!=WL_CONNECTED&&millis()-t<15000){delay(250);Serial.print('.');}
@@ -106,24 +169,78 @@ static bool wifiConnect(){
     return true;
   }
   Serial.println(F("[WIFI] offline; recepcao LoRa continua."));
+  Serial.printf("[DIAG] WiFi: status=%d; confira rede 2.4 GHz, credenciais e IP fixo\n",(int)WiFi.status());
   return false;
 }
 
-static bool loraBegin(){
+// Apenas pinos SPI conhecidos e NSS confirmado no Config.h sao testados automaticamente.
+// O GPIO5 alternativo fica como entrada ate o operador confirmar que e seguro aciona-lo.
+static bool loraBegin(int nss){
+  diagLastLoraAttempt=millis();
+  diagActiveNss=nss;diagActiveSpi=0;
   pinMode(Config::LORA_NSS,OUTPUT);digitalWrite(Config::LORA_NSS,HIGH);
+  pinMode(nss,OUTPUT);digitalWrite(nss,HIGH);
   pinMode(Config::LORA_RST,OUTPUT);digitalWrite(Config::LORA_RST,HIGH);
-  SPI.begin(Config::LORA_SCK,Config::LORA_MISO,Config::LORA_MOSI,Config::LORA_NSS);
-  LoRa.setPins(Config::LORA_NSS,Config::LORA_RST,Config::LORA_DIO0);
-  LoRa.setSPIFrequency(4000000);
-  if(!LoRa.begin(Config::LORA_FREQUENCY_HZ))return false;
-  LoRa.setTxPower(Config::LORA_TX_POWER_DBM);
-  LoRa.setSpreadingFactor(Config::LORA_SF);
-  LoRa.setSignalBandwidth(Config::LORA_BW);
-  LoRa.setCodingRate4(Config::LORA_CR_DENOM);
-  LoRa.setPreambleLength(8);
-  LoRa.setSyncWord(Config::LORA_SYNC_WORD);
-  LoRa.enableCrc();LoRa.receive();
-  return true;
+  // NSS e controlado por software, sem chip select automatico.
+  SPI.begin(Config::LORA_SCK,Config::LORA_MISO,Config::LORA_MOSI,-1);
+  digitalWrite(Config::LORA_RST,LOW);delay(20);
+  digitalWrite(Config::LORA_RST,HIGH);delay(30);
+  Serial.printf("[DIAG V2] Testando NSS=%d | RST=%d | SCK=%d MISO=%d MOSI=%d\n",
+                nss,Config::LORA_RST,Config::LORA_SCK,Config::LORA_MISO,Config::LORA_MOSI);
+  for(uint32_t hz:DIAG_SPI_HZ){
+    uint8_t v[3];
+    for(unsigned i=0;i<3;++i){v[i]=diagReadRadioVersion(nss,hz);delay(5);}
+    Serial.printf("[SPI] NSS=%d | %lu Hz | RegVersion: 0x%02X 0x%02X 0x%02X | %s\n",
+                  nss,(unsigned long)hz,(unsigned)v[0],(unsigned)v[1],(unsigned)v[2],
+                  (v[0]==0x12&&v[1]==0x12&&v[2]==0x12)?"OK":"SEM IDENTIFICACAO VALIDA");
+    if(v[0]!=0x12||v[1]!=0x12||v[2]!=0x12)continue;
+    LoRa.setPins(nss,Config::LORA_RST,Config::LORA_DIO0);
+    LoRa.setSPIFrequency(hz);
+    if(!LoRa.begin(Config::LORA_FREQUENCY_HZ)){
+      Serial.println(F("[DIAG V2] ID valido, mas LoRa.begin falhou apos reset; tentando proxima velocidade."));
+      continue;
+    }
+    LoRa.setTxPower(Config::LORA_TX_POWER_DBM);
+    LoRa.setSpreadingFactor(Config::LORA_SF);
+    LoRa.setSignalBandwidth(Config::LORA_BW);
+    LoRa.setCodingRate4(Config::LORA_CR_DENOM);
+    LoRa.setPreambleLength(8);
+    LoRa.setSyncWord(Config::LORA_SYNC_WORD);
+    LoRa.enableCrc();LoRa.receive();
+    diagActiveSpi=hz;
+    Serial.printf("[LORA] 915 MHz OK | NSS=%d | SPI=%lu Hz | protocolo V%u | sync=0x%02X\n",
+                  nss,(unsigned long)hz,NgProto::VERSION,Config::LORA_SYNC_WORD);
+    return true;
+  }
+  digitalWrite(nss,HIGH);
+  if(nss!=Config::LORA_NSS)pinMode(nss,INPUT);
+  diagActiveNss=Config::LORA_NSS;
+  Serial.println(F("[ERRO] Radio nao identificado. WiFi/HTTP/MQTT continuam; teste de NSS original sera repetido em 30 s."));
+  return false;
+}
+
+static void diagSerialCommands(){
+  // Buffer fixo, nao bloqueante; comandos terminados por NL ou CR.
+  static char cmd[24];static size_t len=0;static bool overflow=false;
+  while(Serial.available()){
+    const char c=(char)Serial.read();
+    if(c=='\r'||c=='\n'){
+      if(!overflow&&len){
+        cmd[len]='\0';
+        if(!strcmp(cmd,"STATUS"))diagStatus("STATUS MANUAL");
+        else if(!strcmp(cmd,"RETRY")&&!diagLoraOk.load())diagLoraOk=loraBegin(Config::LORA_NSS);
+        else if(!strcmp(cmd,"NSS5")&&!diagLoraOk.load()){
+          // Comando opt-in: operador verificou que GPIO5 pode ser acionado como CS.
+          if(DIAG_ALT_NSS==Config::LORA_SCK||DIAG_ALT_NSS==Config::LORA_MISO||
+             DIAG_ALT_NSS==Config::LORA_MOSI||DIAG_ALT_NSS==Config::LORA_RST||
+             DIAG_ALT_NSS==Config::LORA_DIO0||DIAG_ALT_NSS==Config::LORA_NSS){
+            Serial.println(F("[DIAG V2] GPIO5 ja reservado no Config.h; teste bloqueado."));
+          }else diagLoraOk=loraBegin(DIAG_ALT_NSS);
+        }else Serial.println(F("[DIAG V2] STATUS | RETRY (radio offline) | NSS5 (somente apos confirmar GPIO5 seguro)."));
+      }
+      len=0;overflow=false;
+    }else if(!overflow){if(len<sizeof(cmd)-1)cmd[len++]=c;else overflow=true;}
+  }
 }
 
 static void ack(uint8_t dest,uint64_t ackedBootId,uint32_t seq,uint8_t type,int rssi,float snr){
@@ -323,7 +440,7 @@ static bool mqttConnect(){
 static void publishGatewayStatus(){
   if(!mqtt.connected())return;
   JsonDocument doc;
-  doc["gateway_id"]=Config::GATEWAY_ID;doc["online"]=true;doc["ip"]=WiFi.localIP().toString();
+  doc["gateway_id"]=Config::GATEWAY_ID;doc["online"]=true;doc["lora_online"]=diagLoraOk.load();doc["ip"]=WiFi.localIP().toString();
   doc["timestamp_unix"]=unixNow();doc["timestamp_valid"]=unixNow()!=0;
   doc["noise_packets"]=rxNoise;doc["vibration_packets"]=rxVib;doc["crc_errors"]=crcErrors;doc["queue_drops"]=queueDrops;
   doc["firmware"]=Config::FIRMWARE_VERSION;doc["shift_id"]=currentShiftId();
@@ -333,6 +450,7 @@ static void publishGatewayStatus(){
 static void netTask(void*){
   GatewayItem item{};bool pending=false;uint32_t lastStatus=millis()-Config::STATUS_INTERVAL_MS;
   for(;;){
+    diagNetBeatMs.store(millis(),std::memory_order_relaxed);
     if(WiFi.status()==WL_CONNECTED){ensureNtp();mqttConnect();if(mqtt.connected()){if(!mqtt.loop()){mqttOnline=false;}}}
     else mqttOnline=false;
 
@@ -357,7 +475,7 @@ static void netTask(void*){
 
 static void health(){
   JsonDocument doc;
-  doc["ok"]=true;doc["role"]="lora_mqtt_gateway";doc["ip"]=WiFi.localIP().toString();doc["wifi_online"]=WiFi.status()==WL_CONNECTED;
+  doc["ok"]=diagLoraOk.load();doc["lora_online"]=diagLoraOk.load();doc["lora_nss"]=diagActiveNss;doc["lora_spi_hz"]=diagActiveSpi;doc["role"]="lora_mqtt_gateway";doc["ip"]=WiFi.localIP().toString();doc["wifi_online"]=WiFi.status()==WL_CONNECTED;
   doc["lora_mhz"]=915;doc["firmware"]=Config::FIRMWARE_VERSION;doc["protocol_version"]=NgProto::VERSION;doc["shift_id"]=currentShiftId();doc["mqtt_online"]=(bool)mqttOnline;doc["mqtt_broker"]=MQTT_BROKER;doc["mqtt_qos"]=Config::MQTT_QOS;
   doc["timestamp_valid"]=unixNow()!=0;doc["noise_packets"]=rxNoise;doc["vibration_packets"]=rxVib;doc["mqtt_published"]=mqttPublished;doc["mqtt_failures"]=mqttFailures;doc["crc_errors"]=crcErrors;doc["queue_drops"]=queueDrops;
   String j;serializeJson(doc,j);server.send(200,"application/json",j);
@@ -414,31 +532,61 @@ static void receiveLoRa(){
 }
 
 void setup(){
-  Serial.begin(115200);delay(250);
+  Serial.begin(115200);
+  Serial.println(F("\n[BOOT] setup() iniciado - NoiseGuard DIAG V2"));
+  Serial.flush();
+  // Janela curta para a IDE abrir o monitor; mensagens repetidas no boot.
+  for(unsigned i=1;i<=3;++i){
+    delay(500);
+    Serial.printf("[BOOT] UART ativa %u/3 | baud=115200\n",i);
+  }
+  Serial.printf("[BOOT] reset_reason=%d | chip=%s | revisao=%u | flash=%lu bytes | CPU=%u MHz\n",
+                (int)esp_reset_reason(),ESP.getChipModel(),(unsigned)ESP.getChipRevision(),
+                (unsigned long)ESP.getFlashChipSize(),(unsigned)ESP.getCpuFreqMHz());
+  diagStep("Gerando identificador de boot");
   gatewayBootId=generateBootId();
   Serial.println(F("=== GATEWAY V8.1: LoRa SX1276 -> MQTT QoS1 ==="));
   Serial.printf("Firmware=%s | Boot=%s\n",Config::FIRMWARE_VERSION,bootIdHex(gatewayBootId).c_str());
   Serial.printf("LoRa: SCK=%d MISO=%d MOSI=%d NSS=%d RST=%d DIO0=%d\n",Config::LORA_SCK,Config::LORA_MISO,Config::LORA_MOSI,Config::LORA_NSS,Config::LORA_RST,Config::LORA_DIO0);
-  if(!loraBegin())while(true){Serial.println(F("[ERRO] SX1276 - confira 3V3/GND/NSS13/RST14/DIO0=27/antena e se o modulo e realmente SX1276 915 MHz"));delay(2000);}
-  Serial.printf("[LORA] 915 MHz OK | protocolo V%u | sync=0x%02X\n",NgProto::VERSION,Config::LORA_SYNC_WORD);
+  diagLoraOk=loraBegin(Config::LORA_NSS);
+  if(!diagLoraOk.load())Serial.println(F("[DIAG V2] Modo degradado: radio offline, testando rede independentemente."));
+  Serial.println(F("[DIAG V2] Serial: STATUS / RETRY; NSS5 apenas se GPIO5 confirmado seguro."));
 
+  diagStep("WiFi: inicio");
   wifiConnect();
+  diagStep("WiFi: etapa finalizada; preparando MQTT");
   mqtt.begin(MQTT_BROKER,MQTT_PORT,mqttNet);
   mqtt.setOptions(Config::MQTT_KEEPALIVE_SECONDS,true,Config::MQTT_TIMEOUT_MS);
   mqtt.setWill(Config::TOPIC_GATEWAY_STATUS,"{\"gateway_id\":\"GATEWAY_01\",\"online\":false}",true,Config::MQTT_QOS);
 
+  diagStep("HTTP: iniciando servidor /health");
   server.on("/health",health);server.begin();
+  diagStep("FreeRTOS: criando fila de 32 pacotes");
   q=xQueueCreate(32,sizeof(GatewayItem));
-  if(!q)while(true){Serial.println(F("[ERRO] fila gateway"));delay(2000);}
-  xTaskCreatePinnedToCore(netTask,"mqtt",10240,nullptr,1,nullptr,0);
+  if(!q)while(true){Serial.printf("[ERRO] fila gateway | heap=%lu bytes | UART ativa\n",(unsigned long)ESP.getFreeHeap());delay(2000);}
+  diagStep("FreeRTOS: iniciando tarefa MQTT no core 0");
+  diagNetTaskOk=xTaskCreatePinnedToCore(netTask,"mqtt",10240,nullptr,1,nullptr,0)==pdPASS;
+  if(!diagNetTaskOk)Serial.println(F("[ERRO] tarefa MQTT nao criada; sem publicacao MQTT."));
   Serial.println(F("[HTTP] health: http://192.168.137.119/health"));
   Serial.printf("[MQTT] area: %s/XX/ruido | maquina: %s/XX/vibracao\n",Config::TOPIC_NOISE_PREFIX,Config::TOPIC_VIBRATION_PREFIX);
+  diagStep("setup() concluido; entrando no loop()");
+  diagStatus("BOOT CONCLUIDO");
 }
 
 void loop(){
-  receiveLoRa();server.handleClient();
+  if(diagLoraOk.load())receiveLoRa();
+  server.handleClient();
+  diagSerialCommands();
+  if(!diagLoraOk.load() && millis()-diagLastLoraAttempt>=DIAG_LORA_RETRY_MS){
+    diagLoraOk=loraBegin(Config::LORA_NSS);
+  }
   static uint32_t t=0;
   if(WiFi.status()!=WL_CONNECTED&&millis()-t>Config::WIFI_RETRY_MS){t=millis();WiFi.reconnect();}
   ensureNtp();
+  static uint32_t lastDiag=millis();
+  if(millis()-lastDiag>=DIAG_INTERVAL_MS){
+    lastDiag=millis();
+    diagStatus("HEARTBEAT");
+  }
   delay(1);
 }

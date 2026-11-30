@@ -9,7 +9,7 @@ static constexpr char FIRMWARE_VERSION[]="8.1.0";
 
 // LoRa SX1276
 static constexpr long LORA_FREQUENCY_HZ=915000000L;
-static constexpr int LORA_SCK=18,LORA_MISO=19,LORA_MOSI=23,LORA_NSS=13,LORA_RST=14,LORA_DIO0=27;
+static constexpr int LORA_SCK=18,LORA_MISO=19,LORA_MOSI=23,LORA_NSS=5,LORA_RST=14,LORA_DIO0=27;
 static constexpr int LORA_TX_POWER_DBM=14,LORA_SF=7,LORA_CR_DENOM=5;
 static constexpr long LORA_BW=125000L;
 static constexpr uint8_t LORA_SYNC_WORD=0x12; // rede LoRa privada ponto-a-ponto
