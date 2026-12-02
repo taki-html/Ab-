@@ -182,8 +182,8 @@ static constexpr uint32_t ACK_TIMEOUT_MS = 900;
 static constexpr uint8_t SEND_RETRIES = 3;
 
 // Intervalo de transmissao
-static constexpr uint32_t REPORT_INTERVAL_MS = 5000;
-static constexpr uint32_t REPORT_JITTER_MS = 700;
+static constexpr uint32_t REPORT_INTERVAL_MS = 2500;
+static constexpr uint32_t REPORT_JITTER_MS = 300;
 
 // ======================================================
 // VALIDACOES EM TEMPO DE COMPILACAO
