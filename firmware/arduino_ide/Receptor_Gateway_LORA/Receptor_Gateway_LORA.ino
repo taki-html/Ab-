@@ -12,6 +12,39 @@
 #include <cstring>
 #include "Config.h"
 #include "LoraProtocol.h"
+#include <esp_timer.h>
+struct GatewayItem;
+
+static constexpr int LED_STATUS = 13;
+static constexpr uint64_t LED_PULSE_US = 500000;
+
+static esp_timer_handle_t ledTimer = nullptr;
+
+static_assert(
+  LED_STATUS != Config::LORA_NSS &&
+  LED_STATUS != Config::LORA_RST &&
+  LED_STATUS != Config::LORA_SCK &&
+  LED_STATUS != Config::LORA_MISO &&
+  LED_STATUS != Config::LORA_MOSI &&
+  LED_STATUS != Config::LORA_DIO0,
+  "Conflito entre LED e LoRa"
+);
+
+static void ledOff(void*) {
+  digitalWrite(LED_STATUS, LOW);
+}
+
+static void piscarLed() {
+  if (ledTimer == nullptr) return;
+
+  esp_timer_stop(ledTimer);
+
+  digitalWrite(LED_STATUS, HIGH);
+
+  if (esp_timer_start_once(ledTimer, LED_PULSE_US) != ESP_OK) {
+    digitalWrite(LED_STATUS, LOW);
+  }
+}
 
 struct GatewayItem {
   uint8_t type=0;
@@ -526,13 +559,29 @@ static void receiveLoRa(){
   }
 
   if(!valid){++crcErrors;Serial.println(F("[LORA] pacote invalido/tamanho/CRC."));return;}
-  if(duplicate||queued||shiftResync)ack(h->source,h->boot_id,h->seq,h->type,rssi,snr);
+    if (duplicate || queued || shiftResync) {
+    ack(h->source, h->boot_id, h->seq, h->type, rssi, snr);
+    piscarLed();
+  }
   if(duplicate)Serial.printf("[LORA] duplicata node=%u boot=%s seq=%lu -> ACK repetido\n",h->source,bootIdHex(h->boot_id).c_str(),(unsigned long)h->seq);
   if(!duplicate&&!queued&&!shiftResync)Serial.printf("[LORA] DROP fila cheia node=%u seq=%lu\n",h->source,(unsigned long)h->seq);
 }
 
 void setup(){
   Serial.begin(115200);
+    pinMode(LED_STATUS, OUTPUT);
+  digitalWrite(LED_STATUS, LOW);
+
+  esp_timer_create_args_t ledArgs{};
+  ledArgs.callback = ledOff;
+  ledArgs.name = "led_status";
+
+  if (ledTimer == nullptr) {
+    if (esp_timer_create(&ledArgs, &ledTimer) != ESP_OK) {
+      ledTimer = nullptr;
+      Serial.println("[LED] Falha no temporizador");
+    }
+  }
   Serial.println(F("\n[BOOT] setup() iniciado - NoiseGuard DIAG V2"));
   Serial.flush();
   // Janela curta para a IDE abrir o monitor; mensagens repetidas no boot.
