@@ -40,11 +40,36 @@ bool DbACalibration::calculateAndSave() {
   if (!std::isfinite(s)||!std::isfinite(b)||s<5.0f||s>40.0f) {
     Serial.printf("[CAL] Coeficientes suspeitos slope=%.3f offset=%.3f. Nao salvo.\n",s,b); return false;
   }
-  slope_=s; offset_=b; calibrated_=true;
-  Preferences p;
-  if (!p.begin("noise_cal", false)) return false;
-  p.putBool("valid",true); p.putFloat("slope",slope_); p.putFloat("offset",offset_); p.end();
-  printStatus(); return true;
+  
+Preferences p;
+
+if (!p.begin("noise_cal", false)) {
+    Serial.println(F("[CAL] Erro ao abrir NVS."));
+    return false;
+}
+
+const bool saved =
+    p.putBool("valid", false) == 1 &&
+    p.putFloat("slope", s) == sizeof(float) &&
+    p.putFloat("offset", b) == sizeof(float) &&
+    p.putBool("valid", true) == 1;
+
+p.end();
+
+if (!saved) {
+    Serial.println(F("[CAL] Erro ao salvar calibracao."));
+    return false;
+}
+
+slope_ = s;
+offset_ = b;
+calibrated_ = true;
+
+Serial.println(F("[CAL] Calibracao salva com sucesso."));
+printStatus();
+
+return true;
+
 }
 
 void DbACalibration::reset() {

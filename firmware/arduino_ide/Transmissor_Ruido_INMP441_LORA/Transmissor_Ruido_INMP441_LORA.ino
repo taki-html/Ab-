@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <Preferences.h>
 #include <esp_random.h>
+#include <cstdlib>
 #include <cmath>
 #include <stddef.h>
 #include "Config.h"
@@ -99,20 +100,41 @@ static void queueShiftFromAck(uint32_t shiftId){
   portEXIT_CRITICAL(&shiftMux);
 }
 
-static void applyPendingShift(){
-  uint32_t shiftId=0;
-  portENTER_CRITICAL(&shiftMux);
-  shiftId=pendingShiftId;
-  pendingShiftId=0;
-  portEXIT_CRITICAL(&shiftMux);
-  if(shiftId==0 || shiftId==currentShiftId)return;
 
-  Serial.printf("[SHIFT] mudanca detectada: %lu -> %lu\n",
-                (unsigned long)currentShiftId,(unsigned long)shiftId);
-  currentShiftId=shiftId;
-  safety.resetShift();
-  saveShiftCheckpoint();
+static void applyPendingShift() {
+    uint32_t shiftId = 0;
+
+    portENTER_CRITICAL(&shiftMux);
+    shiftId = pendingShiftId;
+    pendingShiftId = 0;
+    portEXIT_CRITICAL(&shiftMux);
+
+    if (shiftId == 0 || shiftId == currentShiftId)
+        return;
+
+    if (currentShiftId == 0) {
+        currentShiftId = shiftId;
+
+        Serial.printf(
+            "[SHIFT] Primeira jornada confirmada: %lu\n",
+            (unsigned long)currentShiftId
+        );
+
+        saveShiftCheckpoint();
+        return;
+    }
+
+    Serial.printf(
+        "[SHIFT] Mudanca detectada: %lu -> %lu\n",
+        (unsigned long)currentShiftId,
+        (unsigned long)shiftId
+    );
+
+    currentShiftId = shiftId;
+    safety.resetShift();
+    saveShiftCheckpoint();
 }
+
 
 static void updateCalibrationMetric(float rms){
   if(!(rms>0.0f)||!std::isfinite(rms))return;
@@ -170,7 +192,20 @@ static void radioTask(void*) {
   for(;;){
     if(xQueueReceive(txQueue,&pkt,portMAX_DELAY)==pdTRUE){
       LoraAckInfo ack{};
-      if(radio.send(pkt,&ack))queueShiftFromAck(ack.current_shift_id);
+      
+if (radio.send(pkt, &ack)) {
+    queueShiftFromAck(ack.current_shift_id);
+
+    Serial.printf(
+        "[LORA] ACK recebido | Jornada=%lu\n",
+        (unsigned long)ack.current_shift_id
+    );
+} else {
+    Serial.println(
+        F("[LORA] Falha no envio ou ACK nao recebido")
+    );
+}
+
     }
   }
 }
@@ -186,8 +221,45 @@ static void printHelp(){
 
 static void handleCommand(String c){
   c.trim(); String u=c; u.toUpperCase();
-  if(u.startsWith("CAL P1 ")){ calibration.setPoint(1,stableCalibrationMetric(),u.substring(7).toFloat()); return; }
-  if(u.startsWith("CAL P2 ")){ calibration.setPoint(2,stableCalibrationMetric(),u.substring(7).toFloat()); return; }
+  
+if (u.startsWith("CAL P1 ") ||
+    u.startsWith("CAL P2 ")) {
+
+    const uint8_t point =
+        u.startsWith("CAL P1 ") ? 1 : 2;
+
+    String value = u.substring(7);
+    value.trim();
+
+    const char* start = value.c_str();
+    char* end = nullptr;
+
+    const float referenceDb = std::strtof(start, &end);
+
+    if (end == start || *end != '\0' ||
+        !std::isfinite(referenceDb) ||
+        referenceDb <= 0.0f) {
+
+        Serial.println(F("[CAL] Referencia dBA invalida."));
+        return;
+    }
+
+    if (calMetricCount < Config::CAL_AVG_WINDOWS) {
+        Serial.println(F("[CAL] Aguarde a coleta de amostras."));
+        return;
+    }
+
+    const float metric = stableCalibrationMetric();
+
+    if (!std::isfinite(metric) || metric <= 0.0f) {
+        Serial.println(F("[CAL] RMS invalido."));
+        return;
+    }
+
+    calibration.setPoint(point, metric, referenceDb);
+    return;
+}
+
   if(u=="CAL SAVE"){calibration.calculateAndSave();return;}
   if(u=="CAL SHOW"){calibration.printStatus();return;}
   if(u=="CAL RESET"){calibration.reset();return;}
@@ -225,7 +297,14 @@ void setup(){
 
   calibration.begin();
   calibration.printStatus();
-  shiftPrefs.begin("noise_shift",false);
+
+if (!shiftPrefs.begin("noise_shift", false)) {
+    while (true) {
+        Serial.println(F("[ERRO] Falha na memoria NVS"));
+        delay(2000);
+    }
+}
+
   if(!loadShiftCheckpoint())safety.resetShift();
   display.begin();
   sequence.begin("noise_seq81");
@@ -234,20 +313,79 @@ void setup(){
   if(!radio.begin()) while(true){Serial.println(F("[ERRO] SX1276 - confira 3V3/SPI/antena"));delay(2000);}
   txQueue=xQueueCreate(4,sizeof(NgProto::NoisePacket));
   if(!txQueue)while(true){Serial.println(F("[ERRO] fila LoRa"));delay(2000);}
-  xTaskCreatePinnedToCore(radioTask,"lora_noise",4096,nullptr,1,nullptr,0);
+ if (xTaskCreatePinnedToCore(
+    radioTask, "lora_noise", 4096,
+    nullptr, 1, nullptr, 0
+) != pdPASS) {
+    while (true) {
+        Serial.println(F("[ERRO] Tarefa LoRa"));
+        delay(2000);
+    }
+}
   nextReportAt=millis()+Config::REPORT_INTERVAL_MS+random(0,Config::REPORT_JITTER_MS+1);
   lastCheckpointAt=millis();
   printHelp();
 }
 
-void loop(){
-  pollSerial();
-  applyPendingShift();
 
-  if(!sensor.readWindow()) return;
-  NoiseSpectrumFrame f{};
-  if(!spectrum.analyze(sensor.samples(),sensor.sampleCount(),f)) return;
-  currentSpectrum=f;
+void loop() {
+    static uint32_t lastDiag = millis();
+    static uint32_t validWindows = 0;
+    static uint32_t readErrors = 0;
+    static uint32_t fftErrors = 0;
+
+    const uint32_t now = millis();
+    const uint32_t elapsed = now - lastDiag;
+
+    if (elapsed >= 10000) {
+
+        const float acquiredTime =
+            float(validWindows) *
+            float(Config::FFT_SIZE) /
+            float(Config::SAMPLE_RATE);
+
+        const float coverage =
+            100.0f * acquiredTime /
+            (float(elapsed) / 1000.0f);
+
+        Serial.printf(
+            "[DIAG I2S] Janelas=%lu | "
+            "Erros leitura=%lu | Erros FFT=%lu | "
+            "Cobertura estimada=%.2f%%\n",
+            (unsigned long)validWindows,
+            (unsigned long)readErrors,
+            (unsigned long)fftErrors,
+            coverage
+        );
+
+        validWindows = 0;
+        readErrors = 0;
+        fftErrors = 0;
+        lastDiag = now;
+    }
+
+    pollSerial();
+    applyPendingShift();
+
+    if (!sensor.readWindow()) {
+        ++readErrors;
+        return;
+    }
+
+    NoiseSpectrumFrame f{};
+
+    if (!spectrum.analyze(
+        sensor.samples(),
+        sensor.sampleCount(), f)) {
+
+        ++fftErrors;
+        return;
+    }
+
+    ++validWindows;
+
+    currentSpectrum = f;
+
   currentMetric=f.a_weighted_rms_fs;
   updateCalibrationMetric(currentMetric);
   const float dba=calibration.convert(currentMetric);

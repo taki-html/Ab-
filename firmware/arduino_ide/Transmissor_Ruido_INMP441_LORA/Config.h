@@ -15,8 +15,8 @@ static constexpr char MONITORING_POINT[] = "Area fabril - ponto 01";
 
 // INMP441 - I2S
 static constexpr int I2S_WS_PIN = 25;
-static constexpr int I2S_SCK_PIN = 26;
-static constexpr int I2S_SD_PIN = 33;
+static constexpr int I2S_SCK_PIN = 27;
+static constexpr int I2S_SD_PIN = 32;
 static constexpr uint32_t SAMPLE_RATE = 32000;
 static constexpr size_t FFT_SIZE = 2048; // 64 ms, 15.625 Hz/bin
 static constexpr float FFT_RESOLUTION_HZ = float(SAMPLE_RATE) / float(FFT_SIZE);
@@ -28,9 +28,9 @@ static constexpr long LORA_FREQUENCY_HZ = 915000000L;
 static constexpr int LORA_SCK = 18;
 static constexpr int LORA_MISO = 19;
 static constexpr int LORA_MOSI = 23;
-static constexpr int LORA_NSS = 13; // evita o pino de strap GPIO5
+static constexpr int LORA_NSS = 5; // evita o pino de strap GPIO5
 static constexpr int LORA_RST = 14;
-static constexpr int LORA_DIO0 = 27;
+static constexpr int LORA_DIO0 = 26;
 static constexpr int LORA_TX_POWER_DBM = 14;
 static constexpr int LORA_SF = 7;
 static constexpr long LORA_BW = 125000L;
@@ -46,8 +46,8 @@ static constexpr int LCD_SCL=22;
 static constexpr uint32_t LCD_REFRESH_MS=500;
 
 // Relatório
-static constexpr uint32_t REPORT_INTERVAL_MS = 5000;
-static constexpr uint32_t REPORT_JITTER_MS = 700;
+static constexpr uint32_t REPORT_INTERVAL_MS = 2500;
+static constexpr uint32_t REPORT_JITTER_MS = 300;
 static constexpr uint32_t SHIFT_CHECKPOINT_MS = 300000; // 5 min: reduz perda sem gravar flash a cada leitura
 static constexpr float SLOW_TAU_SECONDS = 1.0f;
 static constexpr uint8_t CAL_AVG_WINDOWS = 32; // ~2,0 s com FFT de 64 ms

@@ -6,7 +6,9 @@ namespace {
 constexpr float PI_F = 3.14159265358979323846f;
 constexpr float BAND_LOW[NgProto::NOISE_BANDS]  = {31.25f, 125, 250, 500, 1000, 2000, 4000, 8000};
 constexpr float BAND_HIGH[NgProto::NOISE_BANDS] = {125, 250, 500, 1000, 2000, 4000, 8000, 15000};
-constexpr float HANN_POWER_GAIN = 0.375f;
+constexpr float HANN_POWER_GAIN =
+    0.375f * (float(Config::FFT_SIZE - 1) /
+              float(Config::FFT_SIZE));
 }
 
 float NoiseSpectrum::aWeightDb_(float f) {
@@ -23,12 +25,20 @@ float NoiseSpectrum::aWeightDb_(float f) {
   return float(20.0 * std::log10(ra) + 2.0);
 }
 
+
 uint8_t NoiseSpectrum::band_(float hz) {
   for (uint8_t i = 0; i < NgProto::NOISE_BANDS; ++i) {
-    if (hz >= BAND_LOW[i] && hz < BAND_HIGH[i]) return i;
+    const bool lastBand = (i == NgProto::NOISE_BANDS - 1);
+
+    if (hz >= BAND_LOW[i] &&
+        (hz < BAND_HIGH[i] ||
+        (lastBand && hz == BAND_HIGH[i]))) {
+      return i;
+    }
   }
   return 255;
 }
+
 
 void NoiseSpectrum::fft_() {
   const size_t n = Config::FFT_SIZE;

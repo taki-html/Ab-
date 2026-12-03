@@ -99,12 +99,22 @@ void NoiseSafety::update(float dba, float dt, bool calibrated) {
     return;
   }
 
-  const uint16_t allowed=allowedMinutes(s_.dba_slow);
-  s_.max_exposure_minutes=allowed;
-  if (allowed!=0 && allowed!=0xFFFF) {
-    dose_fraction_ += (double(dt)/60.0) / double(allowed);
-  }
-  s_.dose_pct=float(dose_fraction_*100.0);
+
+const uint16_t allowed = allowedMinutes(s_.dba_slow);
+s_.max_exposure_minutes = allowed;
+
+if (allowed == 0) {
+    // Estimativa minima da dose acima de 115 dB(A).
+    // Nao representa um tempo de exposicao permitido.
+    dose_fraction_ += double(dt) / (7.0 * 60.0);
+}
+else if (allowed != 0xFFFF) {
+    dose_fraction_ += double(dt) /
+                      (60.0 * double(allowed));
+}
+
+s_.dose_pct = float(dose_fraction_ * 100.0);
+
 
   if (allowed==0) s_.remaining_minutes=0;
   else if (allowed==0xFFFF) s_.remaining_minutes=0xFFFF;
