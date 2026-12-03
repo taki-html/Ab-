@@ -1,0 +1,24 @@
+# Ajustes para o servidor online (VM na nuvem, ver deploy/README.md). Soma-se ao docker-compose.yml.
+# O deploy/setup.sh grava COMPOSE_FILE no .env, então no servidor basta: sudo docker compose up -d --build
+services:
+  mosquitto:
+    volumes:
+      # Mesmo destino do compose base: troca a config de laboratório pela que exige senha.
+      - ./infra/mosquitto/config/mosquitto.prod.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./infra/mosquitto/config/passwd:/mosquitto/config/passwd:ro
+
+  mysql:
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?defina MYSQL_ROOT_PASSWORD no .env}
+    # Sem porta publicada: o banco só é acessível pelo backend, dentro do Docker.
+    ports: !reset []
+    # Economiza ~200 MB de RAM, importante na VM grátis de 1 GB.
+    command: --performance-schema=OFF
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -p\"$$MYSQL_ROOT_PASSWORD\""]
+
+  backend:
+    environment:
+      DB_PASS: ${MYSQL_ROOT_PASSWORD}
+      MQTT_USER: backend
+      MQTT_PASS: ${MQTT_BACKEND_PASS:?defina MQTT_BACKEND_PASS no .env}

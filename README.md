@@ -32,6 +32,22 @@ docker compose down -v         # parar e APAGAR o banco
 
 A primeira subida demora: baixa as imagens, compila o dashboard e cria o banco.
 
+### Dois modos: laptop ou servidor online
+
+O mesmo repositório roda nos dois lugares; muda só onde o gateway manda os dados.
+
+| | Laptop (laboratório) | Servidor online (VM na AWS) |
+|---|---|---|
+| Como sobe | `docker compose up -d --build` | `bash deploy/setup.sh` na VM, ver [`deploy/README.md`](deploy/README.md) |
+| Broker | sem senha | usuário e senha (gerados pelo script) |
+| MySQL | porta 3306 aberta no laptop | só dentro do Docker |
+| `MQTT_BROKER` do gateway | `192.168.137.1` | IP público da VM |
+| Dashboard | `http://localhost:8000` | `http://IP_DA_VM:8000` |
+
+Quem escolhe o modo é o arquivo `.env`: o `setup.sh` grava nele `COMPOSE_FILE`, que soma o
+`docker-compose.prod.yml`. Sem `.env` (o caso do laptop), vale só o `docker-compose.yml`.
+Não copie o `.env` da VM para o laptop.
+
 Dashboard em <http://localhost:8000>. Ele e a API saem do mesmo container; a documentação da API
 fica em <http://localhost:8000/docs>.
 
@@ -82,6 +98,9 @@ docker compose exec mosquitto mosquitto_pub -t fabrica/teste -m 'ola do terminal
 (Evite JSON nesse comando no PowerShell do Windows: ele apaga as aspas de dentro e
 `{"node_id":1}` chega como `{node_id:1}`. O JSON de verdade vem do nó falso, na etapa 2.)
 
+No servidor online o broker exige senha: acrescente `-u backend -P SENHA` aos dois comandos,
+com a `MQTT_BACKEND_PASS` do `.env` da VM.
+
 A mensagem aparece no terminal 1. Quem publica não sabe quem escuta, e vice-versa — o broker
 faz a ponte. É isso que deixa o gateway e o backend reiniciarem sem um afetar o outro.
 
@@ -128,6 +147,7 @@ sempre `192.168.137.1` e o gateway usa IP fixo `192.168.137.119`.
 | Nó falso (dentro do container do backend) | `mosquitto:1883` |
 | MQTT Explorer (no laptop) | `localhost:1883` |
 | ESP32 gateway (hotspot) | `192.168.137.1:1883` (`MQTT_BROKER` no `secrets.h` do gateway) |
+| ESP32 gateway (servidor online) | `IP_DA_VM:1883`, com `MQTT_USER`/`MQTT_PASS` do `deploy/setup.sh` |
 
 No Windows, o firewall bloqueia o gateway e o celular na primeira vez: libere as portas 1883
 (MQTT) e 8000 (dashboard) na rede privada.

@@ -166,6 +166,8 @@ def start():
         protocol=mqtt.MQTTv311,
         manual_ack=True,
     )
+    if config.MQTT_USER:
+        client.username_pw_set(config.MQTT_USER, config.MQTT_PASS)
     client.on_connect = on_connect
     client.on_message = on_message
     client.reconnect_delay_set(min_delay=1, max_delay=30)

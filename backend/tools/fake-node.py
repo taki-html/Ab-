@@ -128,6 +128,8 @@ def main():
     args = parser.parse_args()
 
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="fake-gateway")
+    if os.getenv("MQTT_USER"):  # no servidor online o broker exige senha
+        client.username_pw_set(os.getenv("MQTT_USER"), os.getenv("MQTT_PASS", ""))
     client.will_set(STATUS_TOPIC, '{"gateway_id":"GATEWAY_01","online":false}', qos=1, retain=True)
     client.connect(args.broker, 1883, keepalive=30)
     client.loop_start()

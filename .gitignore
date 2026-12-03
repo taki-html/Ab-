@@ -6,4 +6,5 @@ dist/
 .env
 infra/mosquitto/data/
 infra/mosquitto/log/
+infra/mosquitto/config/passwd
 firmware/**/secrets.h

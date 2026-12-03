@@ -5,6 +5,9 @@ MQTT_HOST = os.getenv("MQTT_HOST", "mosquitto")
 MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
 MQTT_TOPIC = os.getenv("MQTT_TOPIC", "fabrica/#")
 MQTT_CLIENT_ID = os.getenv("MQTT_CLIENT_ID", "pa2022-backend")
+# Vazio = broker sem senha (laboratório). No servidor online, vem do .env.
+MQTT_USER = os.getenv("MQTT_USER", "")
+MQTT_PASS = os.getenv("MQTT_PASS", "")
 
 DB_HOST = os.getenv("DB_HOST", "mysql")
 DB_PORT = int(os.getenv("DB_PORT", "3306"))
